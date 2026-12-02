@@ -2039,6 +2039,37 @@ describe('makeNeonTubes', () => {
     expect(marks.sort((a, b) => a - b)).toEqual([0, 3, 6]);
   });
 
+  it('records every step with its manual equivalent, in the doc', () => {
+    const doc = openDoc();
+    // Negative control: a typed drawing has no log.
+    expect(doc.process_log).toBeUndefined();
+    const result = ops.makeNeonTubes(doc, allIds(doc), opts);
+    const log = result.doc.process_log ?? [];
+    expect(log).toEqual(result.steps);
+    expect(log.length).toBeGreaterThan(0);
+    for (const s of log) {
+      expect(s.source).toBe('Make neon tubes');
+      expect(s.did.length).toBeGreaterThan(10);
+      expect(s.manual.length).toBeGreaterThan(10);
+    }
+    // One step per kind of thing the counters say happened.
+    const tools = log.map((s) => s.tool);
+    expect(tools.filter((t) => t === 'Join touching runs').length).toBe(1);
+    expect(tools.filter((t) => t === 'Break/Move Opening').length).toBe(result.loopsOpened);
+    expect(tools.filter((t) => t === 'Pen (redraw)').length).toBe(result.spursFolded);
+    expect(tools.filter((t) => t === 'Node edit').length).toBe(result.endsPulledBack);
+    expect(tools.filter((t) => t === 'Mark double-back').length).toBe(4);
+    // A second click changes nothing and logs nothing.
+    const again = ops.makeNeonTubes(result.doc, allIds(result.doc), opts);
+    expect(again.doc).toBe(result.doc);
+    expect(again.steps).toEqual([]);
+    // Export names every step.
+    const md = ops.processLogToMarkdown(result.doc, 'OPEN');
+    expect(md.startsWith('# OPEN\n')).toBe(true);
+    expect(md.match(/^## /gm)?.length).toBe(log.length);
+    expect(md).toContain('By hand:');
+  });
+
   it('opens the O at the bottom with the requested gap', () => {
     const doc = openDoc();
     const bottom = Math.max(...doc.runs[0].polyline.points.map((p) => p[1]));

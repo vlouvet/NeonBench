@@ -19,6 +19,7 @@ import type {
   Label,
   Raceway,
   SegmentKind,
+  ProcessStep,
 } from '../api';
 import {
   RACEWAY_DEFAULT_DEPTH_MM,
@@ -1819,7 +1820,12 @@ export type MakeNeonTubesResult = {
   electrodesPlaced: number;
   doublebacksMarked: number;
   notes: string[];
+  /** What this call did, in order, each with the manual way to do it. Also
+   *  appended to `doc.process_log` when anything changed. */
+  steps: ProcessStep[];
 };
+
+export const MAKE_NEON_TUBES_SOURCE = 'Make neon tubes';
 
 function pointToSegmentMM(p: [number, number], a: [number, number], b: [number, number]): number {
   const dx = b[0] - a[0];
@@ -1969,21 +1975,44 @@ export function makeNeonTubes(
     electrodesPlaced: 0,
     doublebacksMarked: 0,
     notes: [],
+    steps: [],
   };
   if (wanted.length === 0) return result;
+  const mm = (v: number) => `${Math.round(v * 100) / 100} mm`;
+  const at = (p: readonly [number, number]) => `(${Math.round(p[0] * 10) / 10}, ${Math.round(p[1] * 10) / 10})`;
+  const log = (tool: string, runId: string | undefined, did: string, manual: string) => {
+    result.steps.push({ source: MAKE_NEON_TUBES_SOURCE, tool, ...(runId ? { run_id: runId } : {}), did, manual });
+  };
 
   const welded = joinTouchingRuns(doc, wanted);
   let next = welded.doc;
   result.welded = welded.joined;
   let ids = wanted.filter((id) => next.runs.some((r) => r.id === id));
+  if (welded.joined > 0) {
+    const gone = wanted.filter((id) => !ids.includes(id));
+    log(
+      'Join touching runs',
+      undefined,
+      `Welded ${welded.joined} joint${welded.joined === 1 ? '' : 's'} where stroke ends meet: ${wanted.length} strokes became ${ids.length} (${gone.join(', ')} merged into ${ids.join(', ')}).`,
+      `Select tool: Shift-click the strokes of one letter (or drag a box around them). In the sidebar, leave Gap at ${JOIN_TOUCH_DEFAULT_MM} mm and click "Join touching runs".`,
+    );
+  }
   // Bars before ends: a spur folded into its host changes which tube ends
   // exist, so it has to happen before anything is pulled back or electroded.
   for (let guard = 0; guard < ids.length + 1; guard++) {
     const folded = foldSpurIntoHost(next, ids);
     if (!folded) break;
+    const spur = next.runs.find((r) => r.id === folded.spurId)!;
+    const sp = spur.polyline.points;
     next = folded.doc;
     ids = ids.filter((id) => id !== folded.spurId);
     result.spursFolded++;
+    log(
+      'Pen (redraw)',
+      folded.hostId,
+      `Folded bar ${folded.spurId} ${at(sp[0])}–${at(sp[sp.length - 1])} into ${folded.hostId} as an out-and-back leg: the tube runs out to the bar's tip, doubles back, and returns along the same line. Marked the tip double-back and removed ${folded.spurId}.`,
+      `There is no single tool for this. Note the corner points of ${folded.hostId} and the two ends of the bar from the rulers, delete both runs, then with Snap on use the Pen to click the whole path in order — along the tube to where the bar meets it, out to the bar's tip, back to the same meeting point, and on to the end — and press Enter. Then "Mark double-back" and click the bar's tip.`,
+    );
   }
   result.runIds = ids;
 
@@ -2006,10 +2035,23 @@ export function makeNeonTubes(
       next = breakOpen(next, id, lowest);
       result.loopsOpened++;
       result.electrodesPlaced += 2;
+      log(
+        'Break/Move Opening',
+        id,
+        `Opened the closed loop ${id} at its lowest point ${at(pts[lowest])} and put an electrode on each of the two new ends.`,
+        `Click "Break/Move Opening", then click the loop at the bottom, on the vertex nearest ${at(pts[lowest])}.`,
+      );
       if (options.openingGapMM != null && options.openingGapMM > 0) {
         const gap = openEndGap(next, id, options.openingGapMM);
         next = gap.doc;
         if (!gap.applied) result.notes.push(`${id}: opened with the ends touching — ${gap.reason}`);
+        else
+          log(
+            'Break/Move Opening (gap prompt)',
+            id,
+            `Trimmed both new ends of ${id} back equally so they sit ${mm(options.openingGapMM)} apart.`,
+            `Answer OK when Break/Move Opening asks about the default gap. By hand: "Node edit", then drag each end vertex back along the tube until the two ends are ${mm(options.openingGapMM)} apart.`,
+          );
       }
     } else {
       for (const end of ['tail', 'head'] as const) {
@@ -2024,6 +2066,12 @@ export function makeNeonTubes(
         if ('reason' in trimmed) continue;
         next = mapRun(next, id, () => trimmed.run);
         result.endsPulledBack++;
+        log(
+          'Node edit',
+          id,
+          `Pulled the ${end === 'head' ? 'first' : 'last'} end of ${id} back ${mm(pull)} along the tube so it clears the glass it was drawn touching by ${mm(options.clearanceMM)}.`,
+          `"Node edit", click ${id}, then drag its ${end === 'head' ? 'first' : 'last'} end vertex back along the tube until it is ${mm(options.clearanceMM)} from the other glass (delete any vertices it passes).`,
+        );
       }
       run = next.runs.find((r) => r.id === id)!;
       if (hadElectrodes) {
@@ -2032,6 +2080,12 @@ export function makeNeonTubes(
         const last = run.polyline.points.length - 1;
         next = mapRun(next, id, (r) => ({ ...r, electrodes: [{ point_index: 0 }, { point_index: last }] }));
         result.electrodesPlaced += 2;
+        log(
+          'Place electrode',
+          id,
+          `Put an electrode on each end of ${id}: ${at(run.polyline.points[0])} and ${at(run.polyline.points[last])}.`,
+          `Select ${id}, click "Place electrode", then click on the tube just inside each end.`,
+        );
       }
     }
 
@@ -2043,13 +2097,22 @@ export function makeNeonTubes(
     // with electrodes is the operator's (or an earlier pass's) finished work.
     if (hadElectrodes) continue;
     const last = run.polyline.points.length - 1;
+    let markedHere = 0;
     for (const idx of [0, last]) {
       if (!(run.electrodes ?? []).some((e) => e.point_index === idx)) continue;
       const cur = next.runs.find((r) => r.id === id)!;
       if ((cur.annotations ?? []).some((a) => a.kind === 'doubleback' && a.live_index === idx)) continue;
       next = placeAnnotation(next, id, 'doubleback', idx);
       result.doublebacksMarked++;
+      markedHere++;
     }
+    if (markedHere > 0)
+      log(
+        'Mark double-back',
+        id,
+        `Marked ${markedHere === 2 ? 'both ends' : 'one end'} of ${id} double-back, so the electrode folds behind the tube and is hidden from the face.`,
+        `Select ${id}, click "Mark double-back", then click on the tube at each end.`,
+      );
   }
   if (keptElectrodes > 0) {
     result.notes.push(`${keptElectrodes} run${keptElectrodes === 1 ? ' already has' : 's already have'} electrodes and kept them`);
@@ -2060,8 +2123,19 @@ export function makeNeonTubes(
   const changed =
     result.welded + result.loopsOpened + result.endsPulledBack + result.spursFolded + result.electrodesPlaced +
       result.doublebacksMarked > 0;
-  result.doc = changed ? next : doc;
+  result.doc = changed ? { ...next, process_log: [...(doc.process_log ?? []), ...result.steps] } : doc;
+  if (!changed) result.steps = [];
   return result;
+}
+
+/** The process log as a Markdown document, for export and for teaching. */
+export function processLogToMarkdown(doc: DesignDoc, title: string): string {
+  const steps = doc.process_log ?? [];
+  const lines = [`# ${title}`, '', `${steps.length} step${steps.length === 1 ? '' : 's'} recorded by automated actions on this drawing. Each step says what was done and how to do the same thing by hand. Run names are as they were when the step ran.`, ''];
+  steps.forEach((s, i) => {
+    lines.push(`## ${i + 1}. ${s.tool}${s.run_id ? ` (${s.run_id})` : ''}`, '', `- Done by: ${s.source}`, `- What it did: ${s.did}`, `- By hand: ${s.manual}`, '');
+  });
+  return lines.join('\n');
 }
 
 // trimRunEnds cuts `headMM` of glass off the start of an OPEN run and

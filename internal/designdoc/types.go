@@ -72,6 +72,33 @@ type Doc struct {
 	// rely on. A doc with no circuits derives exactly the numbers it
 	// derived before this field existed.
 	Circuits []Circuit `json:"circuits,omitempty"`
+	// ProcessLog records what an automated editor action did to the
+	// drawing, one entry per step, each with the manual tool sequence that
+	// produces the same result. It exists so "Make neon tubes" can be
+	// audited and so a new operator can learn the hand steps from it; it
+	// travels with the version it was saved in.
+	//
+	// It is a record, not an instruction: nothing reads it back to change
+	// geometry, and run ids in it name runs as they were when the step ran.
+	//
+	// omitempty keeps every doc that never used an automated action
+	// byte-identical, the invariant the other optional slices rely on.
+	ProcessLog []ProcessStep `json:"process_log,omitempty"`
+}
+
+// ProcessStep is one entry of Doc.ProcessLog. Mirrors `ProcessStep` in
+// web/src/api.ts; the decoder disallows unknown fields, so the two move
+// together.
+type ProcessStep struct {
+	// Source is the action that produced the step, e.g. "Make neon tubes".
+	Source string `json:"source"`
+	// Tool is the manual tool that does the same thing.
+	Tool string `json:"tool"`
+	// RunID is the run the step acted on, when it acted on one.
+	RunID string `json:"run_id,omitempty"`
+	// Did says what changed. Manual says how to do it by hand.
+	Did    string `json:"did"`
+	Manual string `json:"manual"`
 }
 
 // Circuit is one electrical circuit: the glass between a single pair of

@@ -21,6 +21,7 @@ Doc.groups Group[] omitempty
 Doc.guidelines Guideline[] omitempty
 Doc.raceways Raceway[] omitempty
 Doc.circuits Circuit[] omitempty
+Doc.process_log ProcessStep[] omitempty
 Electrode.point_index integer
 Electrode.housing_type string omitempty
 Electrode.bore_diameter_mm number omitempty
@@ -40,6 +41,11 @@ Label.text string
 Polyline.points number[2][]
 Polyline.closed boolean
 Polyline.segment_types string[] omitempty
+ProcessStep.source string
+ProcessStep.tool string
+ProcessStep.run_id string omitempty
+ProcessStep.did string
+ProcessStep.manual string
 Raceway.id string
 Raceway.x_mm number
 Raceway.length_mm number

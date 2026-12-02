@@ -3043,6 +3043,46 @@ export default function EditorPage() {
               })}
             </ul>
           )}
+          {/* How it was made — the steps automated actions (Make neon tubes)
+              took on this drawing, each with the manual way to do it. Saved
+              with the version, so it can be audited later and exported as a
+              training handout. */}
+          {(doc.process_log?.length ?? 0) > 0 && (
+            <details className="process-log">
+              <summary>
+                <strong>How it was made ({doc.process_log!.length} steps)</strong>
+              </summary>
+              <div className="path-ops-buttons">
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  title="Download these steps as a Markdown file"
+                  onClick={() => {
+                    const name = project?.name ?? 'design';
+                    const md = ops.processLogToMarkdown(doc, `${name} — how it was made`);
+                    const url = URL.createObjectURL(new Blob([md], { type: 'text/markdown' }));
+                    const a = document.createElement('a');
+                    a.href = url;
+                    a.download = `${name.replace(/[^\w-]+/g, '_')}-steps.md`;
+                    a.click();
+                    URL.revokeObjectURL(url);
+                  }}
+                >
+                  Export steps
+                </button>
+              </div>
+              <ol className="process-log__list">
+                {doc.process_log!.map((s, i) => (
+                  <li key={i}>
+                    <strong>{s.tool}</strong>
+                    {s.run_id ? ` · ${s.run_id}` : ''}
+                    <div>{s.did}</div>
+                    <div className="muted"><em>By hand:</em> {s.manual}</div>
+                  </li>
+                ))}
+              </ol>
+            </details>
+          )}
           {/* Tier 2 #136 — Circuits. A circuit is what the shop will WIRE:
               several runs spliced into one tube, one electrode pair, one
               transformer. It is deliberately not a Layer (a selection
