@@ -370,7 +370,10 @@ export type Annotation = {
   // visual reads as a subtle dip rather than a clear bridge. Pure-
   // additive JSON; old design blobs without this value deserialize
   // cleanly to one of the three pre-existing kinds.
-  kind: 'jump' | 'support' | 'doubleback' | 'drop_bend';
+  // `rise_turn` — a tube END that turns 90° away from the face so its
+  // electrode points straight back at the wall (Blazek's "rise turn" /
+  // "drop turn" ends). Go keeps Annotation.kind as a free string.
+  kind: 'jump' | 'support' | 'doubleback' | 'drop_bend' | 'rise_turn';
   live_index: number;
 };
 

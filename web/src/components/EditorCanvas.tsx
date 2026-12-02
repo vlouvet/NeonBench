@@ -56,6 +56,7 @@ export type EditorTool =
   // substrate). NW's special-bend-toggle equivalent, kind-vocabulary
   // distinct from a `jump`'s horseshoe-over-an-obstacle.
   | 'drop_bend'
+  | 'rise_turn'
   | 'insert-doubleback'
   | 'bend'
   | 'label'
@@ -83,7 +84,7 @@ export type EditorTool =
   // them. Esc / right-click cancels the staged source.
   | 'connect';
 
-export type AnnotationKind = 'jump' | 'support' | 'doubleback' | 'drop_bend';
+export type AnnotationKind = 'jump' | 'support' | 'doubleback' | 'drop_bend' | 'rise_turn';
 
 type StagedBlockout = { runId: string; liveIndex: number };
 
@@ -1688,7 +1689,8 @@ export default function EditorCanvas({
       tool === 'jump' ||
       tool === 'support' ||
       tool === 'doubleback' ||
-      tool === 'drop_bend'
+      tool === 'drop_bend' ||
+      tool === 'rise_turn'
     ) {
       const world = clientToWorld(e.clientX, e.clientY);
       if (!world) return;
@@ -3572,6 +3574,9 @@ export default function EditorCanvas({
         {tool === 'doubleback' && (
           <span className="meta hint">Click the apex of a hairpin to mark it as an intentional double-back</span>
         )}
+        {tool === 'rise_turn' && (
+          <span className="meta hint">Click a tube end to mark a rise turn (the end turns straight back toward the wall)</span>
+        )}
         {tool === 'drop_bend' && (
           <span className="meta hint">Click on a path to mark a drop bend (tube dips behind the substrate at this vertex)</span>
         )}
@@ -4043,6 +4048,18 @@ function AnnotationMarker({
       <g onClick={onClick} style={{ cursor: 'pointer' }}>
         <circle cx={x} cy={y} r={r} fill="#fff" stroke="#1aa37a" strokeWidth={r * 0.15} />
         <path d={d} fill="none" stroke="#1aa37a" strokeWidth={r * 0.25} strokeLinecap="round" />
+      </g>
+    );
+  }
+  if (kind === 'rise_turn') {
+    // Quarter-turn arrow: the tube end leaves the face at a right angle.
+    const u = r * 0.55;
+    const d = `M${x - u},${y + u} L${x - u},${y - u * 0.2} A${u * 0.8},${u * 0.8} 0 0 1 ${x - u * 0.2},${y - u} L${x + u},${y - u}`;
+    return (
+      <g onClick={onClick} style={{ cursor: 'pointer' }}>
+        <title>Rise turn</title>
+        <circle cx={x} cy={y} r={r} fill="#fff" stroke="#0e7490" strokeWidth={r * 0.15} />
+        <path d={d} fill="none" stroke="#0e7490" strokeWidth={r * 0.25} strokeLinecap="round" />
       </g>
     );
   }

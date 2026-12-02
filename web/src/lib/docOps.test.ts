@@ -1977,21 +1977,20 @@ describe('makeNeonTubes', () => {
     // O, P, E, N — one piece of glass per letter.
     expect(result.doc.runs.length).toBe(4);
     expect(result.runIds.length).toBe(4);
-    expect(result.welded).toBe(5);
+    expect(result.welded).toBe(6);
     expect(result.loopsOpened).toBe(1);
     expect(result.spursFolded).toBe(1);
-    for (const run of result.doc.runs) {
+    const kindsAt = (run: DesignRun, idx: number) =>
+      (run.annotations ?? []).filter((a) => a.live_index === idx).map((a) => a.kind);
+    result.doc.runs.forEach((run, n) => {
       const last = run.polyline.points.length - 1;
       expect(run.polyline.closed).toBe(false);
       expect(run.electrodes?.map((e) => e.point_index).sort((a, b) => a - b)).toEqual([0, last]);
-    }
-    // Every tube end is marked double-back, so its electrode folds behind.
-    for (const run of result.doc.runs) {
-      const last = run.polyline.points.length - 1;
-      const marks = (run.annotations ?? []).filter((a) => a.kind === 'doubleback').map((a) => a.live_index);
-      expect(marks).toContain(0);
-      expect(marks).toContain(last);
-    }
+      // The opened O ends in two double-backs; P, E and N end in rise turns.
+      const want = n === 0 ? 'doubleback' : 'rise_turn';
+      expect(kindsAt(run, 0)).toContain(want);
+      expect(kindsAt(run, last)).toContain(want);
+    });
   });
 
   it("bends the E as one tube along Blazek's path", () => {
@@ -2033,10 +2032,10 @@ describe('makeNeonTubes', () => {
     expect(e.polyline.points.length).toBe(want.length);
     e.polyline.points.forEach((p, i) => near(p, want[i]));
     expect(e.electrodes?.map((x) => x.point_index)).toEqual([0, 6]);
-    // Double-backs at both ends (electrodes fold behind the bars) and at the
-    // middle bar's tip.
-    const marks = (e.annotations ?? []).filter((a) => a.kind === 'doubleback').map((a) => a.live_index);
-    expect(marks.sort((a, b) => a - b)).toEqual([0, 3, 6]);
+    // A double-back at the middle bar's tip, a rise turn on each end.
+    const kind = (k: string) => (e.annotations ?? []).filter((a) => a.kind === k).map((a) => a.live_index).sort((a, b) => a - b);
+    expect(kind('doubleback')).toEqual([3]);
+    expect(kind('rise_turn')).toEqual([0, 6]);
   });
 
   it('records every step with its manual equivalent, in the doc', () => {
@@ -2054,11 +2053,12 @@ describe('makeNeonTubes', () => {
     }
     // One step per kind of thing the counters say happened.
     const tools = log.map((s) => s.tool);
-    expect(tools.filter((t) => t === 'Join touching runs').length).toBe(1);
+    expect(tools.filter((t) => t === 'Join touching runs').length).toBe(2); // P and N
     expect(tools.filter((t) => t === 'Break/Move Opening').length).toBe(result.loopsOpened);
     expect(tools.filter((t) => t === 'Pen (redraw)').length).toBe(result.spursFolded);
     expect(tools.filter((t) => t === 'Node edit').length).toBe(result.endsPulledBack);
-    expect(tools.filter((t) => t === 'Mark double-back').length).toBe(4);
+    expect(tools.filter((t) => t === 'Mark double-back').length).toBe(1); // the O
+    expect(tools.filter((t) => t === 'Mark rise turn').length).toBe(3); // P, E, N
     // A second click changes nothing and logs nothing.
     const again = ops.makeNeonTubes(result.doc, allIds(result.doc), opts);
     expect(again.doc).toBe(result.doc);

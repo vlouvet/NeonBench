@@ -12,7 +12,8 @@ export type IconKind =
   | 'jump'
   | 'support'
   | 'doubleback'
-  | 'drop_bend';
+  | 'drop_bend'
+  | 'rise_turn';
 
 export function CategoryIcon({ kind }: { kind: IconKind }) {
   const common = {
@@ -59,6 +60,12 @@ export function CategoryIcon({ kind }: { kind: IconKind }) {
       return (
         <svg {...common}>
           <path d="M5 13 L5 6 Q5 3 8 3 Q11 3 11 6 L11 13" fill="none" stroke="#06b6d4" strokeWidth="1.8" strokeLinecap="round" />
+        </svg>
+      );
+    case 'rise_turn':
+      return (
+        <svg {...common}>
+          <path d="M4 13 L4 8 Q4 4 8 4 L13 4" fill="none" stroke="#0e7490" strokeWidth="1.8" strokeLinecap="round" />
         </svg>
       );
     case 'drop_bend':

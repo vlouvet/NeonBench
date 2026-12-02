@@ -7,6 +7,7 @@ import {
   electrodeEnd,
   electrodeLayout,
   endTangent,
+  endMark,
   isDoubledBack,
   trimPathEnd,
   type ElectrodeLayout,
@@ -52,7 +53,8 @@ export function layoutRunGlass(
       }
       const segIdx = end === 'head' ? 0 : out.length - 1;
       const seg = out[segIdx];
-      const layout = electrodeLayout(seg.points, end, anchor, doubled, diameterMM);
+      const mark = isJumper ? null : endMark(run, i, diameterMM);
+      const layout = electrodeLayout(seg.points, end, anchor, mark === 'doubleback', diameterMM, mark === 'rise_turn');
       if (layout.trimMM > 0) {
         const trimmed = trimPathEnd(seg.points, end, layout.trimMM);
         const shift = (idx: number) => idx - trimmed.removedFromHead;

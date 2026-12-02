@@ -1011,7 +1011,7 @@ export default function EditorPage() {
 
   function placeAnnotation(
     runId: string,
-    kind: 'jump' | 'support' | 'doubleback' | 'drop_bend',
+    kind: 'jump' | 'support' | 'doubleback' | 'drop_bend' | 'rise_turn',
     liveIndex: number,
   ) {
     editDoc((prev) => ops.placeAnnotation(prev, runId, kind, liveIndex));
@@ -1243,6 +1243,7 @@ export default function EditorPage() {
       if (result.spursFolded > 0) bits.push(`folded ${n(result.spursFolded, 'bar', 'bars')} in as a double-back`);
       if (result.endsPulledBack > 0) bits.push(`pulled ${n(result.endsPulledBack, 'end', 'ends')} back off other glass`);
       if (result.electrodesPlaced > 0) bits.push(`placed ${n(result.electrodesPlaced, 'electrode', 'electrodes')}`);
+      if (result.riseTurnsMarked > 0) bits.push(`marked ${n(result.riseTurnsMarked, 'rise turn', 'rise turns')}`);
       if (result.doublebacksMarked > 0) bits.push(`marked ${n(result.doublebacksMarked, 'double-back', 'double-backs')}`);
       setStatusMessage(
         [`${n(result.runIds.length, 'tube', 'tubes')}: ${bits.join(', ')}.`, ...result.notes].join(' '),
@@ -2523,6 +2524,12 @@ export default function EditorPage() {
               onClick={() => setTool('drop_bend')}
               title={tip('tool.drop_bend', 'Mark a drop bend (tube briefly dips behind the substrate; emits a DROP entry in the bend list, a subtle dip in 3D preview)')}
             >Mark drop</button>
+            <button
+              type="button"
+              className={tool === 'rise_turn' ? 'tool-btn active' : 'tool-btn'}
+              onClick={() => setTool('rise_turn')}
+              title="Mark a tube end as a rise turn: the glass turns 90° away from the face and the electrode points straight back at the wall"
+            >Mark rise turn</button>
             <button
               type="button"
               className={tool === 'insert-doubleback' ? 'tool-btn active' : 'tool-btn'}

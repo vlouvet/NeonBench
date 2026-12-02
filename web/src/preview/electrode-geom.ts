@@ -71,7 +71,7 @@ export type ElectrodeLayout = {
   /** 'straight' — out along the tube. 'fold' — doubled back behind the
    *  tube end. 'behind' — marked double-back somewhere a fold cannot be
    *  drawn (mid-run, closed loop): the electrode points straight back. */
-  kind: 'straight' | 'fold' | 'behind';
+  kind: 'straight' | 'fold' | 'turn' | 'behind';
   /** Centreline of the folded glass (fold + return leg), scene coords.
    *  Empty unless kind === 'fold'. */
   foldPath: P3[];
@@ -117,17 +117,27 @@ export function endTangent(points: ReadonlyArray<P2>, end: 'head' | 'tail', span
  * the vertex the click snapped to may be the one next to it.
  */
 export function isDoubledBack(run: DesignRun, electrodeIndex: number, tubeDiameterMM: number): boolean {
+  return endMark(run, electrodeIndex, tubeDiameterMM) === 'doubleback';
+}
+
+/** The end treatment marked on (or right beside) this electrode. A rise turn
+ *  on the electrode's own vertex wins over a double-back nearby. */
+export function endMark(run: DesignRun, electrodeIndex: number, tubeDiameterMM: number): 'doubleback' | 'rise_turn' | null {
   const electrode = run.electrodes?.[electrodeIndex];
   const pts = run.polyline.points;
-  if (!electrode || !run.annotations?.length) return false;
+  if (!electrode || !run.annotations?.length) return null;
   const here = pts[electrode.point_index];
-  if (!here) return false;
+  if (!here) return null;
   const live = runArcs(run).live;
-  return run.annotations.some((a) => {
-    if (a.kind !== 'doubleback') return false;
-    const p = pts[live[a.live_index]];
-    return p !== undefined && dist(p, here) <= 1.5 * tubeDiameterMM;
-  });
+  const near = (kind: string, reachMM: number) =>
+    run.annotations!.some((a) => {
+      if (a.kind !== kind) return false;
+      const p = pts[live[a.live_index]];
+      return p !== undefined && dist(p, here) <= reachMM;
+    });
+  if (near('rise_turn', 0.01)) return 'rise_turn';
+  if (near('doubleback', 1.5 * tubeDiameterMM)) return 'doubleback';
+  return null;
 }
 
 /** Which end of an OPEN run this electrode terminates, if either. */
@@ -152,6 +162,7 @@ export function electrodeLayout(
   anchor: P2,
   doubledBack: boolean,
   tubeDiameterMM: number,
+  riseTurn = false,
 ): ElectrodeLayout {
   const here: P3 = [anchor[0], -anchor[1], 0];
   if (end === null) {
@@ -161,12 +172,24 @@ export function electrodeLayout(
   }
   const [tx, ty] = endTangent(path, end, tubeDiameterMM);
   const t: P3 = [tx, -ty, 0]; // doc → scene: flip y
+  const R = tubeDiameterMM / 2;
+  const rb = FOLD_RADIUS_MULT * tubeDiameterMM;
+  if (riseTurn) {
+    // One quarter turn away from the face; the outermost glass lands on the
+    // drawn end, as with the fold.
+    const trim = rb + R;
+    const start: P3 = [here[0] - t[0] * trim, here[1] - t[1] * trim, 0];
+    const foldPath: P3[] = [];
+    for (let k = 0; k <= FOLD_SAMPLES / 2; k++) {
+      const th = (Math.PI / 2) * (k / (FOLD_SAMPLES / 2));
+      foldPath.push([start[0] + t[0] * rb * Math.sin(th), start[1] + t[1] * rb * Math.sin(th), -rb * (1 - Math.cos(th))]);
+    }
+    return { kind: 'turn', foldPath, trimMM: trim, origin: foldPath[foldPath.length - 1], axis: [0, 0, -1] };
+  }
   if (!doubledBack) {
     return { kind: 'straight', foldPath: [], trimMM: 0, origin: here, axis: t };
   }
 
-  const R = tubeDiameterMM / 2;
-  const rb = FOLD_RADIUS_MULT * tubeDiameterMM;
   // The fold's outermost glass (centreline apex + tube radius) lands on the
   // drawn end, so the fold starts rb + R back along the tube.
   const trim = rb + R;

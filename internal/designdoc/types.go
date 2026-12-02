@@ -573,7 +573,7 @@ type Bend struct {
 // WITHIN the live arc, same convention as Blockout.StartLiveIndex, so
 // user intent survives later edits to electrodes or direction.
 type Annotation struct {
-	Kind      string `json:"kind"` // "jump" | "support" | "doubleback" | "drop_bend"
+	Kind      string `json:"kind"` // "jump" | "support" | "doubleback" | "drop_bend" | "rise_turn"
 	LiveIndex int    `json:"live_index"`
 }
 
