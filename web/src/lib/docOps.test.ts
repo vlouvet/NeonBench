@@ -2070,6 +2070,63 @@ describe('makeNeonTubes', () => {
     expect(md).toContain('By hand:');
   });
 
+  // One capital of the default font, as typed, then through the button.
+  function letter(ch: string) {
+    const strokes = hersheyTextToRuns({ text: ch, font: 'rowmans', capHeightMM: 100, originX: 0, originY: 100 });
+    const doc: DesignDoc = {
+      version: 1,
+      view_box_mm: [0, 0, 1000, 500],
+      runs: strokes.map((r, i) => ({ id: `text-${i + 1}`, polyline: { points: r.points, closed: false }, tube_diameter_mm: 12 })),
+    };
+    const ys = strokes.flatMap((r) => r.points.map((q) => q[1]));
+    const made = ops.makeNeonTubes(doc, allIds(doc), opts).doc;
+    return { typed: doc, made, top: Math.min(...ys), bottom: Math.max(...ys) };
+  }
+  const marksOf = (run: DesignRun, kind: string) =>
+    (run.annotations ?? []).filter((a) => a.kind === kind).map((a) => a.live_index).sort((a, b) => a - b);
+
+  it("ends the A on its two feet and doubles the crossbar (Blazek Book 1 'A')", () => {
+    const { typed, made, bottom } = letter('A');
+    expect(typed.runs.length).toBe(3);
+    expect(made.runs.length).toBe(1);
+    const pts = made.runs[0].polyline.points;
+    const last = pts.length - 1;
+    // Both ends on the baseline: the feet.
+    expect(pts[0][1]).toBeCloseTo(bottom, 6);
+    expect(pts[last][1]).toBeCloseTo(bottom, 6);
+    // Two double-backs: the apex, and the crossbar's tip — which is on the
+    // crossbar's height and stops short of the far leg.
+    const dbs = marksOf(made.runs[0], 'doubleback').map((i) => pts[i]);
+    expect(dbs.length).toBe(2);
+    const crossY = typed.runs[2].polyline.points[0][1];
+    const tip = dbs.find((q) => Math.abs(q[1] - crossY) < 2)!; // junctions snap onto the legs
+    expect(tip).toBeDefined();
+    const [l, r] = typed.runs[2].polyline.points.map((q) => q[0]).sort((a, b) => a - b);
+    expect(Math.min(Math.abs(tip[0] - l), Math.abs(tip[0] - r))).toBeGreaterThan(10);
+    expect(marksOf(made.runs[0], 'rise_turn')).toEqual([0, last]);
+  });
+
+  it("ends the H at its two tops and doubles the lower halves (Blazek Book 1 'H')", () => {
+    const { made, top, bottom } = letter('H');
+    expect(made.runs.length).toBe(1);
+    const pts = made.runs[0].polyline.points;
+    expect(pts[0][1]).toBeCloseTo(top, 6);
+    expect(pts[pts.length - 1][1]).toBeCloseTo(top, 6);
+    const dbs = marksOf(made.runs[0], 'doubleback').map((i) => pts[i][1]);
+    expect(dbs.length).toBe(2);
+    for (const y of dbs) expect(y).toBeCloseTo(bottom, 6);
+  });
+
+  it('marks a hairpin apex double-back, and leaves a wider corner alone', () => {
+    const v = letter('V').made.runs[0];
+    expect(marksOf(v, 'doubleback')).toEqual([1]);
+    // W has three; Z's corners (about 56 degrees) are a Z bend, not a hairpin.
+    expect(marksOf(letter('W').made.runs[0], 'doubleback')).toEqual([1, 2, 3]);
+    expect(marksOf(letter('Z').made.runs[0], 'doubleback')).toEqual([]);
+    // L's right angle is nowhere near.
+    expect(marksOf(letter('L').made.runs[0], 'doubleback')).toEqual([]);
+  });
+
   it('opens the O at the bottom with the requested gap', () => {
     const doc = openDoc();
     const bottom = Math.max(...doc.runs[0].polyline.points.map((p) => p[1]));

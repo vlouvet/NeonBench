@@ -1878,6 +1878,9 @@ function tJunctionPullBackMM(
   return 0;
 }
 
+const END_ON_JUNCTION_MULT = 1.25;
+const END_HEIGHT_WEIGHT = 0.05;
+
 // planSingleTubes — route one tube through every stroke of a letter.
 //
 // Blazek's SINGLE TUBE pages (Book 1: A, E, H, K, R, T, Y …) all do the same
@@ -2021,7 +2024,22 @@ function planSingleTubes(
       if (budget-- <= 0) return;
       if (best && cost >= best.cost) return;
       if (covered === es.length) {
-        best = { cost, walk: walk.slice() };
+        // Where the tube ENDS is worth some extra doubled glass, but not any
+        // amount. Both weights are ours, fitted to his pages:
+        //  - An end on a junction costs END_ON_JUNCTION_MULT clearances.
+        //    'A' ends on both feet with the crossbar doubled although
+        //    doubling part of a leg is 12 mm shorter; 'P' still ends at the
+        //    bowl, where the alternative would double half the stem.
+        //  - Higher ends are preferred at END_HEIGHT_WEIGHT mm of glass per
+        //    mm of height: 'H' finishes at the two tops with the lower
+        //    halves doubled, though the font's crossbar sits a little above
+        //    centre and the upper halves are 8 mm shorter.
+        let final = cost;
+        for (const n of [startNode, at]) {
+          if ((degree.get(n) ?? 0) > 1 && leaves > 0) final += END_ON_JUNCTION_MULT * clearanceMM;
+          final += nodes[n][1] * END_HEIGHT_WEIGHT;
+        }
+        if (!best || final < best.cost) best = { cost: final, walk: walk.slice() };
         return;
       }
       for (let i = 0; i < es.length; i++) {
@@ -2059,9 +2077,14 @@ function planSingleTubes(
         }
       }
     };
-    for (const s0 of starts) dfs(s0, 0, 0);
+    const leaves = [...degree.values()].filter((d) => d === 1).length;
+    let startNode = starts[0];
+    for (const s0 of starts) {
+      startNode = s0;
+      dfs(s0, 0, 0);
+    }
     const found = best as { cost: number; walk: Step[] } | null;
-    if (!found || found.cost >= total * 10) continue;
+    if (!found || found.cost >= total * 10) continue; // only reachable by a non-immediate retrace
 
     // 5. Emit the tube. A doubled piece whose tip sits on other glass stops
     // `clearanceMM` short of it.
@@ -2221,6 +2244,9 @@ function foldSpurIntoHost(
   return null;
 }
 
+/** Legs meeting at less than this are a hairpin, marked double-back. */
+const HAIRPIN_APEX_DEG = 50;
+
 export function makeNeonTubes(
   doc: DesignDoc,
   runIds: readonly string[],
@@ -2303,6 +2329,9 @@ export function makeNeonTubes(
   result.runIds = ids;
 
   let keptElectrodes = 0;
+  const hadElectrodesBefore = new Set(
+    next.runs.filter((r) => ids.includes(r.id) && (r.electrodes ?? []).length > 0).map((r) => r.id),
+  );
   let arcEnds = 0;
   for (const id of ids) {
     let run = next.runs.find((r) => r.id === id)!;
@@ -2407,6 +2436,39 @@ export function makeNeonTubes(
           ? `Marked ${markedHere === 2 ? 'both ends' : 'one end'} of ${id} double-back: each end folds behind the tube so the two folds sit side by side at the opening.`
           : `Marked ${markedHere === 2 ? 'both ends' : 'one end'} of ${id} as a rise turn: the end turns away from the face and the electrode points straight back at the wall.`,
         `Select ${id}, click "${endKind === 'doubleback' ? 'Mark double-back' : 'Mark rise turn'}", then click on the tube at each end.`,
+      );
+  }
+  // Hairpin apexes. Blazek labels the points of 'A', 'M', 'N', 'V' and 'W'
+  // "DB": a corner that sharp is bent as a double-back. The angle is ours —
+  // his pages give none — set between those apexes (21°–42° in the default
+  // font) and the corners of 'Z' (56°), which he calls a "Z bend".
+  for (const id of ids) {
+    if (hadElectrodesBefore.has(id)) continue;
+    const run = next.runs.find((r) => r.id === id);
+    if (!run || run.polyline.closed || runHasArcs(run)) continue;
+    const pts = run.polyline.points;
+    let apexes = 0;
+    for (let i = 1; i < pts.length - 1; i++) {
+      const la = segLenMM(pts[i - 1], pts[i]);
+      const lb = segLenMM(pts[i], pts[i + 1]);
+      // Legs shorter than a tube are curve samples, not the arms of a hairpin.
+      if (la < options.clearanceMM || lb < options.clearanceMM) continue;
+      const cos =
+        ((pts[i - 1][0] - pts[i][0]) * (pts[i + 1][0] - pts[i][0]) + (pts[i - 1][1] - pts[i][1]) * (pts[i + 1][1] - pts[i][1])) /
+        (la * lb);
+      if (cos < Math.cos((HAIRPIN_APEX_DEG * Math.PI) / 180)) continue;
+      const cur = next.runs.find((r) => r.id === id)!;
+      if ((cur.annotations ?? []).some((a) => a.kind === 'doubleback' && a.live_index === i)) continue;
+      next = placeAnnotation(next, id, 'doubleback', i);
+      result.doublebacksMarked++;
+      apexes++;
+    }
+    if (apexes > 0)
+      log(
+        'Mark double-back (apex)',
+        id,
+        `Marked ${apexes} hairpin ${apexes === 1 ? 'apex' : 'apexes'} of ${id} double-back: the two legs meet at less than ${HAIRPIN_APEX_DEG}°, which is bent as a double-back, not a plain corner.`,
+        `Select ${id}, click "Mark double-back", then click each sharp point of the letter.`,
       );
   }
   if (keptElectrodes > 0) {
