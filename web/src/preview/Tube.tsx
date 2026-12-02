@@ -5,7 +5,7 @@ import Electrode from './Electrode';
 import { EmissiveTubeMaterial } from './materials/EmissiveTubeMaterial';
 import type { RunSegment } from './segment-split';
 import { pathLength } from './glass-path';
-import { layoutRunGlass, segmentCentreline } from './tube-assembly';
+import { crossingsBySegment, layoutRunGlass, segmentCentreline } from './tube-assembly';
 import {
   DEFAULT_TUBE_DIAMETER_MM,
   TUBE_RADIAL_SEGMENTS,
@@ -85,6 +85,11 @@ export default function Tube({
     [run, diameterMM, isJumper],
   );
 
+  const segmentCrossings = useMemo(
+    () => crossingsBySegment(segments, crossingPoints, radius),
+    [segments, crossingPoints, radius],
+  );
+
   if (segments.length === 0) return null;
 
   return (
@@ -96,7 +101,7 @@ export default function Tube({
           radius={radius}
           color={run.color}
           isJumper={isJumper}
-          crossingPoints={crossingPoints}
+          crossingPoints={segmentCrossings[idx]}
         />
       ))}
       {electrodes.map((e, electrodeIdx) =>

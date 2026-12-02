@@ -97,12 +97,14 @@ export const JUMP_LIFT_CLUSTER_GAP_MULT = 4.0;
  * Bug #09 — automatic lift where tubes cross without an explicit jump.
  *
  * Two tubes of equal diameter D stop intersecting once their centre lines are
- * D apart, so 1.0 would be the bare minimum and this carries 25% clearance.
+ * D apart, so 1.0 would be the bare minimum. Measured on the rendered path
+ * (glass-check.ts), 1.25 left a square crossing just under one diameter and
+ * 1.5 left the diagonals of an 'X' 0.2 mm short; 1.75 clears both.
  * Deliberately far below a jump's 2.5×: a jump is a fabrication instruction the
  * designer made, while this is only the preview refusing to draw glass through
  * glass. Tubes may stack; they may not intersect.
  */
-export const AUTO_CROSSING_LIFT_HEIGHT_MULT = 1.25;
+export const AUTO_CROSSING_LIFT_HEIGHT_MULT = 1.75;
 /** Falloff span for the auto-crossing kernel, in diameters. */
 export const AUTO_CROSSING_LIFT_SPAN_MULT = 3.0;
 

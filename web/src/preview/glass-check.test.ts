@@ -3,6 +3,7 @@ import type { DesignDoc } from '../api';
 import * as ops from '../lib/docOps';
 import { hersheyTextToRuns } from '../lib/hershey/text';
 import { closestGlass } from './glass-check';
+import { splitRunBySegments } from './segment-split';
 
 const D = 12;
 // No @types/node in this project: reach the two node things by name.
@@ -20,16 +21,48 @@ function glyphDoc(text: string, originX = 0, originY = 200, prefix = 't'): Desig
 }
 
 describe('closestGlass', () => {
-  it('flags two tubes drawn across each other', () => {
+  it('flags two tubes drawn side by side closer than one diameter', () => {
     const doc: DesignDoc = {
       version: 1,
       view_box_mm: [0, 0, 1000, 500],
       runs: [
         { id: 'a', polyline: { points: [[0, 50], [100, 50]], closed: false }, tube_diameter_mm: D },
-        { id: 'b', polyline: { points: [[50, 0], [50, 100]], closed: false }, tube_diameter_mm: D },
+        { id: 'b', polyline: { points: [[0, 55], [100, 55]], closed: false }, tube_diameter_mm: D },
       ],
     };
     expect(closestGlass(doc, D)!.distanceMM).toBeLessThan(D);
+  });
+
+  it('finds two tubes that cross clear, because the preview lifts one over the other', () => {
+    const cross = (bx: number): DesignDoc => ({
+      version: 1,
+      view_box_mm: [0, 0, 1000, 500],
+      runs: [
+        { id: 'a', polyline: { points: [[0, 50], [100, 50]], closed: false }, tube_diameter_mm: D },
+        { id: 'b', polyline: { points: [[bx, 0], [100 - bx, 100]], closed: false }, tube_diameter_mm: D },
+      ],
+    });
+    // Square on. (A shallow crossing still comes up short: the lift's span
+    // does not widen with the angle. Not fixed here.)
+    expect(closestGlass(cross(50), D)!.distanceMM).toBeGreaterThanOrEqual(D);
+  });
+
+  it("makes the X one tube with a hidden link, clear at the crossing (Blazek Book 1 'X')", () => {
+    const typed = glyphDoc('X');
+    expect(typed.runs.length).toBe(2);
+    const made = ops.makeNeonTubes(typed, typed.runs.map((r) => r.id), opts).doc;
+    expect(made.runs.length).toBe(1);
+    const x = made.runs[0];
+    const pts = x.polyline.points;
+    // Four points: down one diagonal, along the bottom, up the other.
+    expect(pts.length).toBe(4);
+    expect(pts[1][1]).toBeCloseTo(pts[2][1], 6);
+    expect(pts[1][1]).toBeGreaterThan(pts[0][1]);
+    // The bottom piece, and only it, is dark: the two diagonals stay lit.
+    const segs = splitRunBySegments(x);
+    expect(segs.map((sg) => sg.isBlockout)).toEqual([false, true, false]);
+    expect(segs[1].points).toEqual([pts[1], pts[2]]);
+    expect(closestGlass(made, D)!.distanceMM).toBeGreaterThanOrEqual(D);
   });
 
   it('finds the E clear once Make neon tubes has folded its bar behind', () => {

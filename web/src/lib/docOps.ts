@@ -1820,6 +1820,8 @@ export type MakeNeonTubesResult = {
   electrodesPlaced: number;
   doublebacksMarked: number;
   riseTurnsMarked: number;
+  /** Blocked-out links added between tips to keep a letter one tube. */
+  hiddenLinks: number;
   notes: string[];
   /** What this call did, in order, each with the manual way to do it. Also
    *  appended to `doc.process_log` when anything changed. */
@@ -1899,13 +1901,19 @@ const END_HEIGHT_WEIGHT = 0.05;
 //
 // Only plain strokes take part: open, arc-free, no electrodes or marks. A
 // letter the search cannot finish is left for joinTouchingRuns below.
-type PlanEdge = { a: number; b: number; pts: [number, number][]; len: number };
+type PlanEdge = { a: number; b: number; pts: [number, number][]; len: number; hidden?: boolean };
+
+/** A hidden link may be at most this many clearances long. */
+const HIDDEN_LINK_MAX_MULT = 5;
+/** A stroke group shorter than this many clearances is a dot: it cannot be a
+ *  tube of its own and is tied to the nearest glass by a hidden link. */
+const DOT_MAX_MULT = 3;
 
 function planSingleTubes(
   doc: DesignDoc,
   ids: readonly string[],
   clearanceMM: number,
-): { doc: DesignDoc; merged: number; doubled: number; planned: { id: string; from: string[]; doubled: number }[] } {
+): { doc: DesignDoc; merged: number; doubled: number; planned: { id: string; from: string[]; doubled: number; links: number }[] } {
   // Twice the weld tolerance: the default font draws 'A''s crossbar 1.4 mm
   // short of each leg, which at any tube size is glass in glass. Kept small
   // so two strokes that merely run close are not treated as joined.
@@ -1922,10 +1930,38 @@ function planSingleTubes(
     return t;
   };
 
-  // 1. Split each stroke where another stroke's end lands on its side.
+  // 1a. Where two strokes CROSS, both are cut: a crossing is a junction of
+  // four arms ('t', 'f', '4', 'X').
+  type Cut = { seg: number; t: number; p: [number, number] };
+  const crossCuts = new Map<string, Cut[]>();
+  for (let i = 0; i < strokes.length; i++)
+    for (let j = i + 1; j < strokes.length; j++) {
+      const A = strokes[i].polyline.points;
+      const B = strokes[j].polyline.points;
+      for (let a = 0; a < A.length - 1; a++)
+        for (let b = 0; b < B.length - 1; b++) {
+          const rx = A[a + 1][0] - A[a][0];
+          const ry = A[a + 1][1] - A[a][1];
+          const sx = B[b + 1][0] - B[b][0];
+          const sy = B[b + 1][1] - B[b][1];
+          const den = rx * sy - ry * sx;
+          if (Math.abs(den) < 1e-9) continue;
+          const t = ((B[b][0] - A[a][0]) * sy - (B[b][1] - A[a][1]) * sx) / den;
+          const u = ((B[b][0] - A[a][0]) * ry - (B[b][1] - A[a][1]) * rx) / den;
+          if (t <= 0 || t >= 1 || u <= 0 || u >= 1) continue;
+          const p: [number, number] = [A[a][0] + t * rx, A[a][1] + t * ry];
+          // A crossing right at a stroke's end is an end landing on a side,
+          // which the next step already handles.
+          if ([A[0], A[A.length - 1], B[0], B[B.length - 1]].some((e) => segLenMM(e, p) <= tol)) continue;
+          crossCuts.set(strokes[i].id, [...(crossCuts.get(strokes[i].id) ?? []), { seg: a, t, p }]);
+          crossCuts.set(strokes[j].id, [...(crossCuts.get(strokes[j].id) ?? []), { seg: b, t: u, p }]);
+        }
+    }
+
+  // 1b. Split each stroke where another stroke's end lands on its side.
   const split = strokes.map((st) => {
     const pts = st.polyline.points.map((q) => [q[0], q[1]] as [number, number]);
-    const cuts: { seg: number; t: number; p: [number, number] }[] = [];
+    const cuts: Cut[] = [...(crossCuts.get(st.id) ?? [])];
     for (const other of strokes) {
       if (other.id === st.id) continue;
       const op = other.polyline.points;
@@ -1989,15 +2025,61 @@ function planSingleTubes(
   const find = (i: number): number => (comp[i] === i ? i : (comp[i] = find(comp[i])));
   for (const e of edges) comp[find(e.a)] = find(e.b);
 
+  // 3b. Hidden links (Blazek 'X': a blocked-out piece along the bottom joins
+  // the two diagonals into one tube). Candidates, all optional to the search:
+  //  - between two tips of the same letter, where a short dark link may cost
+  //    less glass than doubling two arms;
+  //  - from a dot ('i', 'j') to the nearest glass, since a dot cannot be a
+  //    tube of its own.
+  const realDegree = nodes.map(() => 0);
+  for (const e of edges) {
+    realDegree[e.a]++;
+    realDegree[e.b]++;
+  }
+  const linkMax = HIDDEN_LINK_MAX_MULT * clearanceMM;
+  const link = (a: number, b: number) =>
+    edges.push({ a, b, pts: [nodes[a], nodes[b]], len: segLenMM(nodes[a], nodes[b]), stroke: '', hidden: true });
+  const compLen = new Map<number, number>();
+  for (const e of edges) compLen.set(find(e.a), (compLen.get(find(e.a)) ?? 0) + e.len);
+  for (const [root, len] of [...compLen]) {
+    if (len >= DOT_MAX_MULT * clearanceMM) continue;
+    let bestPair: [number, number] | null = null;
+    let bestD = linkMax;
+    for (let a = 0; a < nodes.length; a++) {
+      if (find(a) !== root) continue;
+      for (let b = 0; b < nodes.length; b++) {
+        if (find(b) === root) continue;
+        const d = segLenMM(nodes[a], nodes[b]);
+        if (d < bestD) {
+          bestD = d;
+          bestPair = [a, b];
+        }
+      }
+    }
+    if (bestPair) {
+      link(bestPair[0], bestPair[1]);
+      comp[find(bestPair[0])] = find(bestPair[1]);
+    }
+  }
+  for (let a = 0; a < nodes.length; a++)
+    for (let b = a + 1; b < nodes.length; b++) {
+      if (realDegree[a] !== 1 || realDegree[b] !== 1 || find(a) !== find(b)) continue;
+      if (segLenMM(nodes[a], nodes[b]) > linkMax) continue;
+      if (edges.some((e) => !e.hidden && ((e.a === a && e.b === b) || (e.a === b && e.b === a)))) continue;
+      link(a, b);
+    }
+
   let next = doc;
-  const out = { doc, merged: 0, doubled: 0, planned: [] as { id: string; from: string[]; doubled: number }[] };
+  const out = { doc, merged: 0, doubled: 0, planned: [] as { id: string; from: string[]; doubled: number; links: number }[] };
   const roots = [...new Set(edges.map((e) => find(e.a)))];
   for (const root of roots) {
     const es = edges.filter((e) => find(e.a) === root);
-    const from = [...new Set(es.map((e) => e.stroke))];
-    if (from.length < 2 || es.length > 14) continue;
+    const from = [...new Set(es.filter((e) => !e.hidden).map((e) => e.stroke))];
+    if (from.length < 2 || es.length > 16) continue;
+    const need = es.filter((e) => !e.hidden).length;
     const degree = new Map<number, number>();
     for (const e of es) {
+      if (e.hidden) continue;
       degree.set(e.a, (degree.get(e.a) ?? 0) + 1);
       degree.set(e.b, (degree.get(e.b) ?? 0) + 1);
     }
@@ -2019,11 +2101,11 @@ function planSingleTubes(
     let budget = 400000;
     const used = es.map(() => 0);
     const walk: Step[] = [];
-    const total = es.reduce((t, e) => t + e.len, 0);
+    const total = es.reduce((t, e) => t + (e.hidden ? 0 : e.len), 0);
     const dfs = (at: number, cost: number, covered: number) => {
       if (budget-- <= 0) return;
       if (best && cost >= best.cost) return;
-      if (covered === es.length) {
+      if (covered === need) {
         // Where the tube ENDS is worth some extra doubled glass, but not any
         // amount. Both weights are ours, fitted to his pages:
         //  - An end on a junction costs END_ON_JUNCTION_MULT clearances.
@@ -2044,7 +2126,7 @@ function planSingleTubes(
       }
       for (let i = 0; i < es.length; i++) {
         const e = es[i];
-        if (used[i] >= 2) continue;
+        if (used[i] >= (e.hidden ? 1 : 2)) continue;
         for (const fwd of [true, false]) {
           if ((fwd ? e.a : e.b) !== at) continue;
           if (e.a === e.b && !fwd) continue;
@@ -2071,7 +2153,7 @@ function planSingleTubes(
           }
           used[i]++;
           walk.push({ e: i, fwd });
-          dfs(fwd ? e.b : e.a, cost + e.len + penalty, covered + (used[i] === 1 ? 1 : 0));
+          dfs(fwd ? e.b : e.a, cost + e.len + penalty, covered + (used[i] === 1 && !e.hidden ? 1 : 0));
           walk.pop();
           used[i]--;
         }
@@ -2090,6 +2172,7 @@ function planSingleTubes(
     // `clearanceMM` short of it.
     const pts: [number, number][] = [];
     const tips: number[] = [];
+    const dark: [number, number][] = [];
     const push = (seq: [number, number][]) => {
       for (const q of seq) if (pts.length === 0 || segLenMM(pts[pts.length - 1], q) > 1e-9) pts.push(q);
     };
@@ -2109,7 +2192,42 @@ function planSingleTubes(
         tips.push(pts.length - 1);
         push(seq.slice(0, -1).reverse());
         i++;
+      } else if (e.hidden) {
+        push([seq[0]]);
+        const startIdx = pts.length - 1;
+        push(seq);
+        dark.push([startIdx, pts.length - 1]);
       } else push(seq);
+    }
+    // Drop vertices the route passes straight through. A crossing was made a
+    // vertex so the search could see it; left in the tube, the two passes
+    // would share that vertex, and the preview only lifts one tube over
+    // another where their SEGMENTS cross, not where they touch at a vertex.
+    {
+      const fixed = new Set<number>([0, pts.length - 1, ...tips, ...dark.flat()]);
+      const map: number[] = [];
+      const kept: [number, number][] = [];
+      for (let i = 0; i < pts.length; i++) {
+        let drop = false;
+        const isCrossing = [...crossCuts.values()].some((cs) => cs.some((c) => segLenMM(c.p, pts[i]) <= tol));
+        if (isCrossing && !fixed.has(i) && kept.length > 0 && i < pts.length - 1) {
+          const a = kept[kept.length - 1];
+          const b = pts[i];
+          const c = pts[i + 1];
+          const cross = (b[0] - a[0]) * (c[1] - b[1]) - (b[1] - a[1]) * (c[0] - b[0]);
+          const dot = (b[0] - a[0]) * (c[0] - b[0]) + (b[1] - a[1]) * (c[1] - b[1]);
+          drop = dot > 0 && Math.abs(cross) <= 1e-6 * (segLenMM(a, b) * segLenMM(b, c) + 1);
+        }
+        map.push(kept.length - (drop ? 1 : 0));
+        if (!drop) kept.push(pts[i]);
+      }
+      for (let t = 0; t < tips.length; t++) tips[t] = map[tips[t]];
+      for (const d of dark) {
+        d[0] = map[d[0]];
+        d[1] = map[d[1]];
+      }
+      pts.length = 0;
+      pts.push(...kept);
     }
     const keep = from[0];
     next = {
@@ -2120,13 +2238,20 @@ function planSingleTubes(
           if (r.id !== keep) return r;
           const polyline = { ...r.polyline, points: pts, closed: false };
           delete polyline.segment_types;
-          return { ...r, polyline };
+          const withLinks = { ...r, polyline };
+          // The link is dark glass: blocked out, so it does not read as part
+          // of the letter. On an open run a live index is a vertex index, and
+          // a block-out darkens the glass LEADING INTO each vertex it names
+          // (blockoutSegments), so the piece a→b is the range (a+1)…b.
+          if (dark.length > 0)
+            withLinks.blockouts = dark.map(([a, b]) => ({ start_live_index: a + 1, end_live_index: b }));
+          return withLinks;
         }),
     };
     for (const t of tips) next = placeAnnotation(next, keep, 'doubleback', t);
     out.merged += from.length - 1;
     out.doubled += tips.length;
-    out.planned.push({ id: keep, from, doubled: tips.length });
+    out.planned.push({ id: keep, from, doubled: tips.length, links: dark.length });
   }
   out.doc = next;
   return out;
@@ -2264,6 +2389,7 @@ export function makeNeonTubes(
     electrodesPlaced: 0,
     doublebacksMarked: 0,
     riseTurnsMarked: 0,
+    hiddenLinks: 0,
     notes: [],
     steps: [],
   };
@@ -2278,6 +2404,15 @@ export function makeNeonTubes(
   result.welded += plan.merged;
   result.spursFolded += plan.doubled;
   for (const pl of plan.planned) {
+    result.hiddenLinks += pl.links;
+    if (pl.links > 0)
+      log(
+        'Pen + Mark blockout',
+        pl.id,
+        `Joined strokes ${pl.from.join(', ')} into one tube, ${pl.id}, with ${pl.links} hidden link${pl.links === 1 ? '' : 's'}: a straight piece of glass between two tips that is not part of the letter, blocked out so it stays dark. A link is used where it costs less glass than doubling back, and to tie a dot to its stem.`,
+        `With the Pen, redraw the strokes as one path, clicking straight from one tip to the next where the link goes, and press Enter. Then "Mark blockout" and click the two ends of the link.`,
+      );
+    if (pl.doubled === 0 && pl.links > 0) continue;
     if (pl.doubled === 0)
       log(
         'Join touching runs',

@@ -14,7 +14,7 @@ import type { DesignDoc, DesignRun } from '../api';
 import { findCrossings, overCrossingPointsByRun } from './crossings';
 import { electrodeSpecForTube } from './electrode-geom';
 import { densify, type P3 } from './glass-path';
-import { layoutRunGlass, segmentCentreline } from './tube-assembly';
+import { crossingsBySegment, layoutRunGlass, segmentCentreline } from './tube-assembly';
 
 export const NEIGHBOUR_ARC_MULT = 6;
 
@@ -45,7 +45,8 @@ export function runGlassChain(
     ends[end] = [...foldPath, origin, tip].map(flip);
   });
   const tube: P3[] = [];
-  for (const seg of segments) tube.push(...segmentCentreline(seg, D / 2, crossingPoints));
+  const perSegment = crossingsBySegment(segments, crossingPoints, D / 2);
+  segments.forEach((seg, i) => tube.push(...segmentCentreline(seg, D / 2, perSegment[i])));
   return [...ends.head.slice().reverse(), ...tube, ...ends.tail];
 }
 

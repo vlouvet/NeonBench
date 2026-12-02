@@ -1241,6 +1241,7 @@ export default function EditorPage() {
       if (result.welded > 0) bits.push(`welded ${n(result.welded, 'joint', 'joints')}`);
       if (result.loopsOpened > 0) bits.push(`opened ${n(result.loopsOpened, 'loop', 'loops')}`);
       if (result.spursFolded > 0) bits.push(`folded ${n(result.spursFolded, 'bar', 'bars')} in as a double-back`);
+      if (result.hiddenLinks > 0) bits.push(`added ${n(result.hiddenLinks, 'hidden link', 'hidden links')}`);
       if (result.endsPulledBack > 0) bits.push(`pulled ${n(result.endsPulledBack, 'end', 'ends')} back off other glass`);
       if (result.electrodesPlaced > 0) bits.push(`placed ${n(result.electrodesPlaced, 'electrode', 'electrodes')}`);
       if (result.riseTurnsMarked > 0) bits.push(`marked ${n(result.riseTurnsMarked, 'rise turn', 'rise turns')}`);

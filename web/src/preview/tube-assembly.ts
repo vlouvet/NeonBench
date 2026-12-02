@@ -116,3 +116,28 @@ export function segmentCentreline(
       : shapeGlassPath(lifted, segment.doublebackPolylineIndices.map(remap), radius * 2);
     return shaped;
 }
+
+/**
+ * Hand each crossing point to ONE segment of the run. A run split by a
+ * block-out (a hidden link) can cross itself with the two passes in different
+ * segments; each segment matched the point on its own, both lifted, and the
+ * glass still met in the middle. The first segment that passes through the
+ * point takes it.
+ */
+export function crossingsBySegment(
+  segments: ReadonlyArray<RunSegment>,
+  crossingPoints: ReadonlyArray<readonly [number, number]> | undefined,
+  radius: number,
+): (readonly [number, number])[][] {
+  const out: (readonly [number, number])[][] = segments.map(() => []);
+  for (const c of crossingPoints ?? []) {
+    for (let i = 0; i < segments.length; i++) {
+      if (segments[i].points.length < 2) continue;
+      if (crossingArcPositions(segments[i].points, [c], radius * 0.5).length > 0) {
+        out[i].push(c);
+        break;
+      }
+    }
+  }
+  return out;
+}
