@@ -4,6 +4,7 @@ import {
   api,
   parseDoc,
   parseReport,
+  DEFAULT_TUBE_END_GAP_MM,
   RACEWAY_DEFAULT_DEPTH_MM,
   RACEWAY_DEFAULT_HEIGHT_MM,
   type DesignDoc,
@@ -1161,10 +1162,91 @@ export default function EditorPage() {
   // the Break/Move Opening tool on a non-loop stroke printed its explanation
   // to devtools and showed the operator nothing, which is the same silence
   // Tier 1 #127 set out to remove. Same trap as PR #140's toast bug.
+  //
+  // THE GAP PROMPT. breakOpen leaves the two ends on the same point, which is
+  // a faithful rewrite of the loop and not a tube anyone can bend. So the
+  // operator is asked once whether to pull the ends apart to the project's
+  // tube end gap (ProjectDetail → Tube end gap; ¼ in when unset). Declining
+  // keeps the old behaviour — ends touching, open the gap by hand in node
+  // edit. The break is tried on the current doc BEFORE asking, so a click
+  // that cannot break anything reports why instead of asking a question whose
+  // answer would not matter.
   function breakOpenOnRun(runId: string, vertexIndex: number) {
     try {
-      applyOp((prev) => ({ doc: ops.breakOpen(prev, runId, vertexIndex) }));
+      if (!doc) return;
+      ops.breakOpen(doc, runId, vertexIndex);
+      const gapMM = project?.tube_end_gap_mm ?? DEFAULT_TUBE_END_GAP_MM;
+      const useGap =
+        gapMM > 0 &&
+        window.confirm(
+          `Leave the default ${gapMM} mm gap between the two tube ends?\n\n` +
+            `OK — trim both ends back so they sit ${gapMM} mm apart.\n` +
+            'Cancel — break the loop with the ends touching, and open the gap yourself in Node edit.',
+        );
+      const result = applyOp((prev) => {
+        const broken = ops.breakOpen(prev, runId, vertexIndex);
+        if (!useGap) return { doc: broken, gap: null as ops.OpenEndGapResult | null };
+        const gap = ops.openEndGap(broken, runId, gapMM);
+        return { doc: gap.doc, gap };
+      });
       setSelectedToOne(runId);
+      if (result?.gap) {
+        setStatusMessage(
+          result.gap.applied
+            ? `Loop opened with a ${gapMM} mm gap between the tube ends.`
+            : `Loop opened with the ends touching — no gap was made because ${result.gap.reason}.`,
+        );
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  // "Make neon tubes" — the whole text-to-glass sequence in one click (weld
+  // touching strokes, open loops, pull T-junction ends back, electrodes,
+  // double-back marks); see ops.makeNeonTubes for what each step does and
+  // declines to do. Works on the selection, or on every run when nothing is
+  // selected. The one decision it cannot make for the operator is the same
+  // one Break/Move Opening asks: whether opened loops get the default gap.
+  // It is only asked when the dry run finds a loop to open.
+  function makeNeonTubesFromSelection() {
+    if (!doc) return;
+    try {
+      const ids = selectedRunIds.length > 0 ? selectedRunIds : doc.runs.map((r) => r.id);
+      const gapMM = project?.tube_end_gap_mm ?? DEFAULT_TUBE_END_GAP_MM;
+      const clearanceMM = (tubeSpec?.min_spacing_mm ?? projDiam + 2) + 0.5;
+      const dry = ops.makeNeonTubes(doc, ids, { openingGapMM: gapMM, clearanceMM });
+      if (dry.doc === doc) {
+        setStatusMessage(
+          ['Nothing to do — these runs are already tubes with electrodes.', ...dry.notes].join(' '),
+        );
+        return;
+      }
+      const useGap =
+        dry.loopsOpened > 0 &&
+        gapMM > 0 &&
+        window.confirm(
+          `${dry.loopsOpened} closed loop${dry.loopsOpened === 1 ? '' : 's'} will be opened at the bottom. ` +
+            `Leave the default ${gapMM} mm gap between the two tube ends?\n\n` +
+            `OK — trim both ends back so they sit ${gapMM} mm apart.\n` +
+            'Cancel — open with the ends touching, and make the gap yourself in Node edit.',
+        );
+      const result = applyOp((prev) =>
+        ops.makeNeonTubes(prev, ids, { openingGapMM: useGap ? gapMM : null, clearanceMM }),
+      );
+      if (!result) return;
+      setSelectedRunIds(result.runIds);
+      const n = (count: number, one: string, many: string) => `${count} ${count === 1 ? one : many}`;
+      const bits: string[] = [];
+      if (result.welded > 0) bits.push(`welded ${n(result.welded, 'joint', 'joints')}`);
+      if (result.loopsOpened > 0) bits.push(`opened ${n(result.loopsOpened, 'loop', 'loops')}`);
+      if (result.spursFolded > 0) bits.push(`folded ${n(result.spursFolded, 'bar', 'bars')} in as a double-back`);
+      if (result.endsPulledBack > 0) bits.push(`pulled ${n(result.endsPulledBack, 'end', 'ends')} back off other glass`);
+      if (result.electrodesPlaced > 0) bits.push(`placed ${n(result.electrodesPlaced, 'electrode', 'electrodes')}`);
+      if (result.doublebacksMarked > 0) bits.push(`marked ${n(result.doublebacksMarked, 'double-back', 'double-backs')}`);
+      setStatusMessage(
+        [`${n(result.runIds.length, 'tube', 'tubes')}: ${bits.join(', ')}.`, ...result.notes].join(' '),
+      );
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
@@ -2562,6 +2644,12 @@ export default function EditorPage() {
               onClick={() => setTool('break-open')}
               title={tip('tool.break-open', 'Break/Move Opening: click a vertex on a closed run to insert an opening, or on an open run to move the existing opening')}
             >Break/Move Opening</button>
+            <button
+              type="button"
+              className="tool-btn"
+              onClick={makeNeonTubesFromSelection}
+              title="Turn the selected strokes (or every run, with nothing selected) into bendable tubes in one step: weld strokes whose ends meet, open closed loops at the bottom, pull ends back off glass they land on, place an electrode on each end and mark the ends double-back"
+            >Make neon tubes</button>
             <span className="toolbar-divider" aria-hidden />
             <button
               type="button"
