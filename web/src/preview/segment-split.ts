@@ -54,6 +54,10 @@ export interface RunSegment {
   // explicitly not clustered with jumps. Empty array (the common
   // case) means no drop-bend dips on this segment.
   dropBendPolylineIndices: number[];
+  // Indices INTO `points` for each `kind: 'doubleback'` annotation in this
+  // slice. A mark on a mid-run reversal sends the return leg behind the
+  // front leg (glass-path.ts); marks elsewhere are ignored by the renderer.
+  doublebackPolylineIndices: number[];
 }
 
 /**
@@ -94,6 +98,7 @@ export function splitRunBySegments(run: DesignRun): RunSegment[] {
   // do not cluster together.
   const jumpPolylineIdxs: number[] = [];
   const dropBendPolylineIdxs: number[] = [];
+  const doublebackPolylineIdxs: number[] = [];
   const annotations = run.annotations ?? [];
   for (const a of annotations) {
     if (a.live_index < 0 || a.live_index >= liveIndices.length) continue;
@@ -101,6 +106,8 @@ export function splitRunBySegments(run: DesignRun): RunSegment[] {
       jumpPolylineIdxs.push(liveIndices[a.live_index]);
     } else if (a.kind === 'drop_bend') {
       dropBendPolylineIdxs.push(liveIndices[a.live_index]);
+    } else if (a.kind === 'doubleback') {
+      doublebackPolylineIdxs.push(liveIndices[a.live_index]);
     }
   }
 
@@ -164,6 +171,15 @@ export function splitRunBySegments(run: DesignRun): RunSegment[] {
         const walkIdx = s.liveIndices.indexOf(di);
         if (walkIdx >= 0) segLocalDropBends.push(localOf[walkIdx]);
       }
+      // Double-back marks ride along the same way; the renderer folds the
+      // return leg of a mid-run double-back behind its front leg.
+      const segLocalDoublebacks: number[] = [];
+      for (const bi of doublebackPolylineIdxs) {
+        // Every walk position at that vertex — a path that passes through the
+        // same vertex twice has only one of them marked, the one in liveIndices.
+        const walkIdx = s.liveIndices.indexOf(bi);
+        if (walkIdx >= 0) segLocalDoublebacks.push(localOf[walkIdx]);
+      }
       return {
         points: expanded,
         isBlockout: s.isBlockout,
@@ -172,6 +188,7 @@ export function splitRunBySegments(run: DesignRun): RunSegment[] {
         closed: wholeRunIsLive,
         jumpPolylineIndices: segLocalJumps,
         dropBendPolylineIndices: segLocalDropBends,
+        doublebackPolylineIndices: segLocalDoublebacks,
       };
     });
 }

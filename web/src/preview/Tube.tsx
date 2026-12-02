@@ -3,7 +3,15 @@ import * as THREE from 'three';
 import type { DesignRun } from '../api';
 import Electrode from './Electrode';
 import { EmissiveTubeMaterial } from './materials/EmissiveTubeMaterial';
+import {
+  electrodeEnd,
+  electrodeLayout,
+  endTangent,
+  isDoubledBack,
+  trimPathEnd,
+} from './electrode-geom';
 import { splitRunBySegments, type RunSegment } from './segment-split';
+import { pathLength, shapeGlassPath } from './glass-path';
 import {
   DEFAULT_TUBE_DIAMETER_MM,
   TUBE_RADIAL_SEGMENTS,
@@ -77,7 +85,52 @@ export default function Tube({
   const isJumper = run.kind === 'jumper';
   const radius = (isJumper ? diameterMM * 0.5 : diameterMM) / 2;
 
-  const segments = useMemo(() => splitRunBySegments(run), [run]);
+  // Electrode layouts are worked out here, not inside <Electrode>, because a
+  // double-back fold REPLACES the last stretch of the drawn tube: the tube
+  // has to be trimmed by exactly what the fold covers, so both halves must
+  // come from the same computation. Layout uses the rendered segment's
+  // points (which follow arc segments), not the raw polyline.
+  const { segments, electrodes } = useMemo(() => {
+    const split = splitRunBySegments(run);
+    const out = split.slice();
+    const laid = (run.electrodes ?? []).map((electrode, i) => {
+      const anchor = run.polyline.points[electrode.point_index];
+      if (!anchor || out.length === 0) return null;
+      const end = electrodeEnd(run, i);
+      const doubled = !isJumper && isDoubledBack(run, i, diameterMM);
+      if (end === null) {
+        // Mid-run or closed loop: point along the glass as it arrives here,
+        // or straight back when marked double-back.
+        const upTo = run.polyline.points.slice(0, electrode.point_index + 1);
+        const layout = electrodeLayout(run.polyline.points, null, anchor, doubled, diameterMM);
+        if (!doubled) {
+          const [tx, ty] =
+            upTo.length >= 2
+              ? endTangent(upTo, 'tail', diameterMM)
+              : endTangent(run.polyline.points, 'head', diameterMM);
+          layout.axis = [tx, -ty, 0];
+        }
+        return { electrode, layout };
+      }
+      const segIdx = end === 'head' ? 0 : out.length - 1;
+      const seg = out[segIdx];
+      const layout = electrodeLayout(seg.points, end, anchor, doubled, diameterMM);
+      if (layout.trimMM > 0) {
+        const trimmed = trimPathEnd(seg.points, end, layout.trimMM);
+        const shift = (idx: number) => idx - trimmed.removedFromHead;
+        const inRange = (idx: number) => idx >= 0 && idx < trimmed.points.length;
+        out[segIdx] = {
+          ...seg,
+          points: trimmed.points,
+          jumpPolylineIndices: seg.jumpPolylineIndices.map(shift).filter(inRange),
+          dropBendPolylineIndices: seg.dropBendPolylineIndices.map(shift).filter(inRange),
+          doublebackPolylineIndices: seg.doublebackPolylineIndices.map(shift).filter(inRange),
+        };
+      }
+      return { electrode, layout };
+    });
+    return { segments: out, electrodes: laid };
+  }, [run, diameterMM, isJumper]);
 
   if (segments.length === 0) return null;
 
@@ -93,14 +146,16 @@ export default function Tube({
           crossingPoints={crossingPoints}
         />
       ))}
-      {run.electrodes?.map((_, electrodeIdx) => (
-        <Electrode
-          key={`electrode-${electrodeIdx}`}
-          run={run}
-          electrodeIndex={electrodeIdx}
-          defaultDiameterMM={defaultDiameterMM}
-        />
-      ))}
+      {electrodes.map((e, electrodeIdx) =>
+        e ? (
+          <Electrode
+            key={`electrode-${electrodeIdx}`}
+            electrode={e.electrode}
+            layout={e.layout}
+            tubeDiameterMM={diameterMM}
+          />
+        ) : null,
+      )}
     </>
   );
 }
@@ -162,8 +217,16 @@ function TubeSegment({
       segment.dropBendPolylineIndices.map(remap),
       crossingArcs,
     );
-    const curve = polylineToCurve(lifted, segment.closed);
-    const segCount = tubeSegmentCount(segment.points);
+    // Fold mid-run double-backs behind, round the corners, and keep the
+    // spline on the straights — see glass-path.ts. A closed loop has no ends
+    // to anchor that treatment, so it keeps the plain spline.
+    const shaped = segment.closed
+      ? lifted
+      : shapeGlassPath(lifted, segment.doublebackPolylineIndices.map(remap), radius * 2);
+    const curve = polylineToCurve(shaped, segment.closed);
+    const segCount = segment.closed
+      ? tubeSegmentCount(segment.points)
+      : Math.max(tubeSegmentCount(segment.points), Math.min(800, Math.round(pathLength(shaped) / 2)));
     return new THREE.TubeGeometry(
       curve,
       segCount,
@@ -176,6 +239,7 @@ function TubeSegment({
     segment.closed,
     segment.jumpPolylineIndices,
     segment.dropBendPolylineIndices,
+    segment.doublebackPolylineIndices,
     crossingPoints,
     radius,
   ]);

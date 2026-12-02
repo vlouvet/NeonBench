@@ -1,171 +1,136 @@
 import { useMemo } from 'react';
 import * as THREE from 'three';
-import type { DesignRun } from '../api';
 import {
   resolveHousing,
   type ElectrodeWithHousing,
 } from '../lib/housingLibrary';
+import {
+  LEAD_WIRE_LENGTH_MM,
+  LEAD_WIRE_RADIUS_MM,
+  electrodeSpecForTube,
+  type ElectrodeLayout,
+} from './electrode-geom';
+import { TUBE_RADIAL_SEGMENTS } from './tube-geom';
 
 /**
- * Electrode renders one tube-end cap: a short metallic cylinder with
- * a hemisphere on top, oriented along the tube's local tangent so the
- * cap reads as continuous with the tube surface rather than as a
- * floating widget.
+ * Electrode renders one tube termination at real size: a clear glass
+ * jacket with a metal shell inside it and two lead wires leaving through
+ * the pinch at the far end. Dimensions come from `electrodeSpecForTube`
+ * (EGL's published table); where the electrode sits and which way it
+ * points comes from `electrodeLayout` — both in `electrode-geom.ts`, which
+ * is where the reasoning lives.
  *
- * Position: walk to `electrode.point_index` in the run's polyline,
- * apply the same Y-flip Phase 3 #2 uses (doc-Y down → three-Y up).
+ * On an end marked double-back the layout also carries `foldPath`: the
+ * glass that folds back behind the tube end to reach the electrode. It is
+ * drawn dark, like block-out paint, because that is what it is on a
+ * finished sign — a return leg nobody is meant to see lit.
  *
- * Tangent: estimated from the polyline neighbor (the previous point
- * for non-zero indices, the next point for index 0). For closed
- * runs an out-of-bounds index falls back to the shape's Y axis,
- * which is harmless visually because the cap is small. The tangent
- * is normalized; when the neighbor is coincident (zero-length
- * tangent), we default to `+Y` so the cylinder still has a defined
- * orientation.
+ * The electrode group is anchored at `layout.origin` and rotated so its
+ * local +Y runs along `layout.axis`; every part below is laid out along +Y
+ * from there.
  *
- * Geometry choices (from spec):
- *   - cylinder radius is `tube_radius * 1.05` so the cap visibly
- *     overlaps the tube end; perfectly flush would z-fight or leave
- *     a hairline gap depending on subpixel rounding.
- *   - cylinder height 6 mm — matches a typical PK-electrode shell.
- *   - hemisphere on top closes the cap end so the user doesn't see
- *     into a hollow cylinder when the camera orbits past the tip.
- *   - color #888 / metalness 0.85 / roughness 0.3 — bright nickel
- *     finish that catches the directional light without competing
- *     with the emissive tube color.
- *
- * The cap protrudes beyond the polyline endpoint by half its height,
- * matching how a real GTO cap solders onto the tube tip rather than
- * stopping flush with the glass.
+ * Tier 3 #62 — the porcelain housing, when the electrode has one, is a
+ * collar around the wire end of the jacket (where a real housing grips it).
  */
+const TAPER_MM = 4;
+const PINCH_MM = 5;
+const HOUSING_HEIGHT_MM = 30;
+
 export default function Electrode({
-  run,
-  electrodeIndex,
-  defaultDiameterMM,
+  electrode,
+  layout,
+  tubeDiameterMM,
 }: {
-  run: DesignRun;
-  electrodeIndex: number;
-  defaultDiameterMM?: number;
+  electrode: ElectrodeWithHousing;
+  layout: ElectrodeLayout;
+  tubeDiameterMM: number;
 }) {
-  const electrode = run.electrodes?.[electrodeIndex] as
-    | ElectrodeWithHousing
-    | undefined;
-  const points = run.polyline.points;
+  const spec = electrodeSpecForTube(tubeDiameterMM);
+  const tubeRadius = tubeDiameterMM / 2;
+  const glassRadius = spec.glassDiameterMM / 2;
+  const glassLength = spec.glassLengthMM;
+  const shellRadius = Math.min(spec.shellDiameterMM / 2, glassRadius * 0.8);
+  const shellLength = spec.shellLengthMM;
 
-  const { position, quaternion, capRadius, capHeight, housingRadius, valid } = useMemo(() => {
-    const fallback = {
-      position: new THREE.Vector3(),
-      quaternion: new THREE.Quaternion(),
-      capRadius: 0,
-      capHeight: 0,
-      housingRadius: 0,
-      valid: false as boolean,
-    };
-    if (!electrode) return fallback;
-    const idx = electrode.point_index;
-    if (idx < 0 || idx >= points.length) return fallback;
+  const quaternion = useMemo(
+    () =>
+      new THREE.Quaternion().setFromUnitVectors(
+        new THREE.Vector3(0, 1, 0),
+        new THREE.Vector3(...layout.axis).normalize(),
+      ),
+    [layout.axis],
+  );
 
-    const [x, y] = points[idx];
-    const here = new THREE.Vector3(x, -y, 0);
-
-    // Pick the neighboring polyline point. Prefer the previous point
-    // (so the cap points AWAY from the tube interior at a tail
-    // electrode); fall back to the next point for index 0.
-    let neighborIdx = idx - 1;
-    if (neighborIdx < 0) {
-      if (run.polyline.closed && points.length > 1) {
-        neighborIdx = points.length - 1;
-      } else {
-        neighborIdx = idx + 1;
-      }
-    }
-    const neighbor = points[neighborIdx];
-    const tangent =
-      neighbor === undefined
-        ? new THREE.Vector3(0, 1, 0)
-        : new THREE.Vector3(x - neighbor[0], -(y - neighbor[1]), 0);
-    if (tangent.lengthSq() < 1e-9) tangent.set(0, 1, 0);
-    tangent.normalize();
-
-    const diameterMM = run.tube_diameter_mm ?? defaultDiameterMM ?? 12;
-    const tubeRadius = diameterMM / 2;
-    const radius = tubeRadius * 1.05;
-    const height = 6;
-
-    // `<cylinderGeometry>` defaults to its long axis along +Y. The
-    // electrode group is anchored at the polyline point and rotated so
-    // the cylinder's +Y aligns with the tangent (pointing outward
-    // away from the tube body). The hemisphere child sits at the top
-    // of the cylinder (+height/2 along local +Y).
-    const yAxis = new THREE.Vector3(0, 1, 0);
-    const q = new THREE.Quaternion().setFromUnitVectors(yAxis, tangent);
-
-    // Tier 3 #62 — resolve the housing dimensions for this electrode.
-    // resolveHousing returns boreMM = 0 for "no housing", which we
-    // surface as housingRadius = 0 (the render gates the housing
-    // cylinder on > 0). Stock shells pull from HOUSING_LIBRARY;
-    // custom housings use the doc-supplied bore.
-    const housing = resolveHousing(
-      electrode.housing_type,
-      electrode.bore_diameter_mm,
+  const foldGeometry = useMemo(() => {
+    if (layout.foldPath.length < 2) return null;
+    const curve = new THREE.CatmullRomCurve3(
+      layout.foldPath.map((p) => new THREE.Vector3(p[0], p[1], p[2])),
+      false,
+      'centripetal',
     );
-    // The housing's bore is the INNER diameter of the porcelain shell.
-    // We render the shell at `bore / 2` so it visually surrounds the
-    // tube cap (whose radius matches the tube's outer diameter); since
-    // tube radii are typically 5–9 mm and shell bores are 9.5 / 12.7,
-    // the shell reads as a chunky collar around the cap. For a shell
-    // smaller than the tube radius, we'd visually clip the cap; in
-    // V1 the operator picks shells matching their tube and the
-    // validator (Tier 3 #62 follow-up) will eventually flag mismatches.
-    const housingRad = housing.boreMM > 0 ? housing.boreMM / 2 : 0;
+    return new THREE.TubeGeometry(curve, 32, tubeRadius, TUBE_RADIAL_SEGMENTS, false);
+  }, [layout.foldPath, tubeRadius]);
 
-    return {
-      position: here,
-      quaternion: q,
-      capRadius: radius,
-      capHeight: height,
-      housingRadius: housingRad,
-      valid: true,
-    };
-  }, [
-    electrode,
-    points,
-    run.polyline.closed,
-    run.tube_diameter_mm,
-    defaultDiameterMM,
-  ]);
+  const housing = resolveHousing(electrode.housing_type, electrode.bore_diameter_mm);
+  const housingRadius = housing.boreMM > 0 ? Math.max(housing.boreMM / 2, glassRadius * 1.15) : 0;
 
-  if (!valid) return null;
+  // Along +Y: taper (tube radius → jacket radius), jacket, pinch, wires.
+  const jacketStart = TAPER_MM;
+  const jacketEnd = jacketStart + glassLength;
+  const shellCentre = jacketStart + glassLength * 0.5;
+  const wireStart = shellCentre + shellLength / 2;
+  const wireEnd = jacketEnd + PINCH_MM + LEAD_WIRE_LENGTH_MM;
+  const wireLength = wireEnd - wireStart;
+  const wireOffset = shellRadius * 0.45;
 
-  // Tier 3 #62 — porcelain housing cylinder. Layered OVER the existing
-  // cap geometry (we don't replace the cap — Phase 3 #6's bright nickel
-  // tip is what reads as "tube end" at zoom-out, the housing is a
-  // background collar). 30 mm tall by spec, sitting flush with the cap
-  // base so it looks bolted to the substrate. Lower segment count
-  // (16) than the cap because the housing is a passive prop in the
-  // scene; doesn't deserve the same poly budget.
-  const HOUSING_HEIGHT_MM = 30;
+  const glass = (
+    <meshStandardMaterial
+      color="#cfe3ea"
+      roughness={0.08}
+      metalness={0.0}
+      transparent
+      opacity={0.32}
+      depthWrite={false}
+    />
+  );
 
   return (
-    <group position={position} quaternion={quaternion}>
-      {housingRadius > 0 && (
-        <mesh position={[0, -HOUSING_HEIGHT_MM / 2, 0]}>
-          <cylinderGeometry
-            args={[housingRadius, housingRadius, HOUSING_HEIGHT_MM, 16]}
-          />
-          <meshStandardMaterial color="#666666" roughness={0.4} metalness={0.6} />
+    <>
+      {foldGeometry && (
+        <mesh geometry={foldGeometry}>
+          <meshStandardMaterial color="#1a1a1a" roughness={0.7} metalness={0.0} emissive="#000000" />
         </mesh>
       )}
-      <mesh position={[0, capHeight / 2, 0]}>
-        <cylinderGeometry args={[capRadius, capRadius, capHeight, 12]} />
-        <meshStandardMaterial color="#888888" roughness={0.3} metalness={0.85} />
-      </mesh>
-      <mesh position={[0, capHeight, 0]}>
-        <sphereGeometry
-          args={[capRadius, 12, 6, 0, Math.PI * 2, 0, Math.PI / 2]}
-        />
-        <meshStandardMaterial color="#888888" roughness={0.3} metalness={0.85} />
-      </mesh>
-    </group>
+      <group position={layout.origin} quaternion={quaternion}>
+        <mesh position={[0, TAPER_MM / 2, 0]}>
+          <cylinderGeometry args={[glassRadius, tubeRadius, TAPER_MM, 16]} />
+          {glass}
+        </mesh>
+        <mesh position={[0, jacketStart + glassLength / 2, 0]}>
+          <cylinderGeometry args={[glassRadius, glassRadius, glassLength, 16]} />
+          {glass}
+        </mesh>
+        <mesh position={[0, jacketEnd + PINCH_MM / 2, 0]}>
+          <cylinderGeometry args={[glassRadius * 0.45, glassRadius, PINCH_MM, 16]} />
+          {glass}
+        </mesh>
+        <mesh position={[0, shellCentre, 0]}>
+          <cylinderGeometry args={[shellRadius, shellRadius, shellLength, 16]} />
+          <meshStandardMaterial color="#8d8f92" roughness={0.35} metalness={0.85} />
+        </mesh>
+        {[-1, 1].map((side) => (
+          <mesh key={side} position={[side * wireOffset, wireStart + wireLength / 2, 0]}>
+            <cylinderGeometry args={[LEAD_WIRE_RADIUS_MM, LEAD_WIRE_RADIUS_MM, wireLength, 6]} />
+            <meshStandardMaterial color="#b9b2a3" roughness={0.4} metalness={0.9} />
+          </mesh>
+        ))}
+        {housingRadius > 0 && (
+          <mesh position={[0, jacketEnd + PINCH_MM - HOUSING_HEIGHT_MM / 2, 0]}>
+            <cylinderGeometry args={[housingRadius, housingRadius, HOUSING_HEIGHT_MM, 16, 1, true]} />
+            <meshStandardMaterial color="#666666" roughness={0.4} metalness={0.6} side={THREE.DoubleSide} />
+          </mesh>
+        )}
+      </group>
+    </>
   );
 }
