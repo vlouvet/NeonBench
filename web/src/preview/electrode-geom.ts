@@ -17,8 +17,8 @@
 // along the tube. On an end marked double-back it does what the pattern
 // books draw (Blazek Book 1, 'O', single tube, bends 2 and 3; Miller p. 120):
 // the tube folds back on itself with the return leg directly BEHIND the
-// front leg, and the electrode sits on that return leg, hidden from the
-// face. The fold is placed so its outermost glass lands on the drawn tube
+// front leg; the glass then turns away from the face and the electrode points
+// straight back toward the wall, hidden from the front. The fold is placed so its outermost glass lands on the drawn tube
 // end — the pattern's end gap stays the gap between the two folds.
 
 import type { DesignRun } from '../api';
@@ -181,9 +181,19 @@ export function electrodeLayout(
   // Return leg: runs back the way the tube came, directly behind it.
   const leg = FOLD_LEG_MULT * tubeDiameterMM;
   const foldEnd = foldPath[foldPath.length - 1];
-  const origin: P3 = [foldEnd[0] - t[0] * leg, foldEnd[1] - t[1] * leg, foldEnd[2]];
-  foldPath.push(origin);
-  return { kind: 'fold', foldPath, trimMM: trim, origin, axis: [-t[0], -t[1], 0] };
+  const legEnd: P3 = [foldEnd[0] - t[0] * leg, foldEnd[1] - t[1] * leg, foldEnd[2]];
+  // Then a quarter turn away from the face, so the electrode points straight
+  // back toward the wall. Laid along the return leg instead, a 60 mm
+  // electrode ran out past the end of any bar shorter than itself and the
+  // two electrodes of a short stroke ('I') met behind it.
+  for (let k = 0; k <= FOLD_SAMPLES / 2; k++) {
+    const th = (Math.PI / 2) * (k / (FOLD_SAMPLES / 2));
+    const along = rb * Math.sin(th);
+    const back = rb * (1 - Math.cos(th));
+    foldPath.push([legEnd[0] - t[0] * along, legEnd[1] - t[1] * along, legEnd[2] - back]);
+  }
+  const origin = foldPath[foldPath.length - 1];
+  return { kind: 'fold', foldPath, trimMM: trim, origin, axis: [0, 0, -1] };
 }
 
 /**

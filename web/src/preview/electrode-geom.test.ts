@@ -89,11 +89,10 @@ describe('electrodeLayout', () => {
       expect(p[2]).toBeLessThanOrEqual(1e-9);
       expect(p[1]).toBeCloseTo(-50, 9);
     }
-    expect(l.origin[2]).toBeCloseTo(-2 * rb, 9);
-    // The electrode heads back the way the tube came.
-    expect(l.axis[0]).toBeCloseTo(-1, 9);
-    expect(l.axis[1]).toBeCloseTo(0, 9);
-    expect(l.axis[2]).toBe(0);
+    // After the return leg the glass turns a quarter away from the face …
+    expect(l.origin[2]).toBeCloseTo(-3 * rb, 9);
+    // … and the electrode points straight back toward the wall.
+    expect(l.axis).toEqual([0, 0, -1]);
   });
 
   it('points a doubled-back electrode straight back when there is no end to fold', () => {

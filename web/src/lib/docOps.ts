@@ -1900,7 +1900,7 @@ function tJunctionPullBackMM(
 function foldSpurIntoHost(
   doc: DesignDoc,
   ids: readonly string[],
-): { doc: DesignDoc; spurId: string; hostId: string } | null {
+): { doc: DesignDoc; spurId: string; hostId: string; doubled: 'bar' | 'stub'; tip: [number, number] } | null {
   const eligible = (r: DesignRun) =>
     !r.polyline.closed && !isGeometricLoop(r) && !runHasArcs(r) && (r.electrodes ?? []).length === 0 &&
     r.polyline.points.length >= 2;
@@ -1942,7 +1942,38 @@ function foldSpurIntoHost(
             next = insertVertex(next, host.id, k, Math.max(0, Math.min(1, t)));
             j = k + 1;
           }
-          const J = next.runs.find((r) => r.id === host.id)!.polyline.points[j];
+          const hp2 = next.runs.find((r) => r.id === host.id)!.polyline.points;
+          const J = hp2[j];
+          // Three arms meet at J: the host's two sides and the spur. One
+          // tube has to run one of them twice, out and back — and the trade
+          // doubles the SHORT one ('E': the middle bar; 'n': the stub of
+          // stem above the arch; 'T': half of the top bar).
+          const pathLen = (pts: [number, number][]) => {
+            let t = 0;
+            for (let m = 1; m < pts.length; m++) t += segLenMM(pts[m - 1], pts[m]);
+            return t;
+          };
+          const headLen = pathLen(hp2.slice(0, j + 1));
+          const tailLen = pathLen(hp2.slice(j));
+          if (pathLen(sp) > Math.min(headLen, tailLen)) {
+            const plain = (r: DesignRun) =>
+              !(r.annotations?.length || r.blockouts?.length || r.bends?.length);
+            if (!plain(host) || !plain(spur)) continue;
+            const spurIn = atHead ? sp.slice(1).reverse() : sp.slice(0, -1);
+            const headShort = headLen <= tailLen;
+            const shortOut = headShort ? hp2.slice(0, j).reverse() : hp2.slice(j + 1);
+            const long = headShort ? hp2.slice(j + 1) : hp2.slice(0, j).reverse();
+            const pts: [number, number][] = [...spurIn, J, ...shortOut, ...shortOut.slice(0, -1).reverse(), J, ...long];
+            const tipIndex = spurIn.length + shortOut.length;
+            next = mapRun(next, host.id, (r) => {
+              const polyline = { ...r.polyline, points: pts };
+              delete polyline.segment_types;
+              return { ...r, polyline };
+            });
+            next = placeAnnotation(next, host.id, 'doubleback', tipIndex);
+            next = { ...next, runs: next.runs.filter((r) => r.id !== spur.id) };
+            return { doc: next, spurId: spur.id, hostId: host.id, doubled: 'stub' as const, tip: pts[tipIndex] };
+          }
           // Spur vertices walking away from the junction, foot excluded.
           const out = (atHead ? sp.slice(1) : sp.slice(0, -1).reverse());
           const path: [number, number][] = [...out, ...out.slice(0, -1).reverse(), J];
@@ -1950,7 +1981,7 @@ function foldSpurIntoHost(
           for (let m = 0; m < path.length; m++) next = moveVertex(next, host.id, j + 1 + m, path[m][0], path[m][1]);
           next = placeAnnotation(next, host.id, 'doubleback', j + out.length);
           next = { ...next, runs: next.runs.filter((r) => r.id !== spur.id) };
-          return { doc: next, spurId: spur.id, hostId: host.id };
+          return { doc: next, spurId: spur.id, hostId: host.id, doubled: 'bar' as const, tip: out[out.length - 1] };
         }
       }
     }
@@ -2010,7 +2041,9 @@ export function makeNeonTubes(
     log(
       'Pen (redraw)',
       folded.hostId,
-      `Folded bar ${folded.spurId} ${at(sp[0])}–${at(sp[sp.length - 1])} into ${folded.hostId} as an out-and-back leg: the tube runs out to the bar's tip, doubles back, and returns along the same line. Marked the tip double-back and removed ${folded.spurId}.`,
+      folded.doubled === 'bar'
+        ? `Folded bar ${folded.spurId} ${at(sp[0])}–${at(sp[sp.length - 1])} into ${folded.hostId} as an out-and-back leg: the tube runs out to the bar's tip, doubles back, and returns along the same line. Marked the tip double-back and removed ${folded.spurId}.`
+        : `Joined ${folded.spurId} onto the side of ${folded.hostId} as one tube. Three arms meet where they touch, and the shortest is the piece of ${folded.hostId} ending at ${at(folded.tip)}, so the tube runs out to that tip, doubles back, and carries on. Marked the tip double-back and removed ${folded.spurId}.`,
       `There is no single tool for this. Note the corner points of ${folded.hostId} and the two ends of the bar from the rulers, delete both runs, then with Snap on use the Pen to click the whole path in order — along the tube to where the bar meets it, out to the bar's tip, back to the same meeting point, and on to the end — and press Enter. Then "Mark double-back" and click the bar's tip.`,
     );
   }
