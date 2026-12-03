@@ -19,6 +19,7 @@ import type {
   Label,
   Raceway,
   SegmentKind,
+  ProcessStep,
 } from '../api';
 import {
   RACEWAY_DEFAULT_DEPTH_MM,
@@ -1663,6 +1664,1066 @@ export function breakOpen(doc: DesignDoc, runId: string, vertexIndex: number): D
     delete next.direction;
     return next;
   });
+}
+
+// openEndGap trims both ends of a freshly broken-open loop back along the
+// glass until they sit `gapMM` apart, measured straight across the opening.
+//
+// WHY THIS EXISTS. breakOpen is geometry-preserving on purpose: the open walk
+// ends on a duplicate of its start, so the two electrodes land on the SAME
+// point. That is a faithful rewrite of the loop and a tube nobody can bend —
+// a real letter 'O' is one tube that almost closes, its two ends doubled back
+// side by side with a small gap between them (Blazek Book 1, 'O', single
+// tube: bends 2 and 3). Until this op the operator made that gap by
+// shift-deleting end vertices in node edit, which loses both electrodes and
+// leaves a gap of whatever the vertex spacing happens to be.
+//
+// THE GAP IS A CHORD, NOT AN ARC LENGTH. Trimming gap/2 of glass off each end
+// only gives a `gapMM` opening where the tube is straight; on a tight curve
+// or at a corner the ends come out closer than asked. So the trim length is
+// solved for: walk outwards until the two cut points are at least `gapMM`
+// apart, then bisect. Both ends lose the same length of glass.
+//
+// Scope, deliberately narrow — anything else returns the doc untouched with a
+// `reason` the page can show, rather than a guess at what was meant:
+//   - the run must be open with its ends coincident (breakOpen's output);
+//   - its electrodes must be exactly the two ends (again breakOpen's output),
+//     because that is what makes a live index a raw vertex index here;
+//   - the glass being cut must be straight segments. A cut point is a linear
+//     interpolation of p[i] -> p[i+1], i.e. of the CHORD; on an arc segment
+//     that is up to a quarter of the chord off the tube (same refusal, same
+//     reason, as insertDoubleback);
+//   - the loop must be long enough that the two cuts cannot meet.
+//
+// The cut itself, and what happens to every field that indexes the points,
+// is trimRunEnds below.
+export type OpenEndGapResult = { doc: DesignDoc; applied: boolean; reason?: string };
+
+export function openEndGap(doc: DesignDoc, runId: string, gapMM: number): OpenEndGapResult {
+  const run = doc.runs.find((r) => r.id === runId);
+  if (!run) return { doc, applied: false, reason: 'run not found' };
+  if (!(gapMM > 0) || !Number.isFinite(gapMM)) {
+    return { doc, applied: false, reason: 'the gap must be a positive number' };
+  }
+  if (!isGeometricLoop(run)) {
+    return { doc, applied: false, reason: 'the tube ends do not meet, so there is no closed opening to widen' };
+  }
+  const pts = run.polyline.points;
+  const last = pts.length - 1;
+  const electrodes = run.electrodes ?? [];
+  const atEnds =
+    electrodes.length === 2 &&
+    electrodes.some((e) => e.point_index === 0) &&
+    electrodes.some((e) => e.point_index === last);
+  if (!atEnds) {
+    return { doc, applied: false, reason: 'the electrodes are not on the two tube ends' };
+  }
+
+  // Cumulative length along the walk, measured the way the validator does.
+  const cum: number[] = [0];
+  for (let i = 0; i < last; i++) cum.push(cum[i] + segLenMM(pts[i], pts[i + 1]));
+  const total = cum[last];
+
+  // at(d) — the point d mm along the walk, the segment it is on, and how far
+  // along that segment (0..1).
+  const at = (d: number): { seg: number; t: number; p: [number, number] } => {
+    let seg = 0;
+    while (seg < last - 1 && cum[seg + 1] < d) seg++;
+    const len = cum[seg + 1] - cum[seg];
+    const t = len > 0 ? Math.max(0, Math.min(1, (d - cum[seg]) / len)) : 0;
+    const p0 = pts[seg];
+    const p1 = pts[seg + 1];
+    return { seg, t, p: [p0[0] + t * (p1[0] - p0[0]), p0[1] + t * (p1[1] - p0[1])] };
+  };
+  const chord = (s: number): number => segLenMM(at(s).p, at(total - s).p);
+
+  // Never cut more than a quarter of the loop off each end: past that the
+  // "gap" is half the letter and the request was not a sensible one.
+  const maxTrim = total / 4;
+  const step = gapMM / 8;
+  let lo = 0;
+  let hi = step;
+  while (hi <= maxTrim && chord(hi) < gapMM) {
+    lo = hi;
+    hi += step;
+  }
+  if (hi > maxTrim) {
+    return { doc, applied: false, reason: `the loop is too small for a ${gapMM} mm opening` };
+  }
+  for (let k = 0; k < 40; k++) {
+    const mid = (lo + hi) / 2;
+    if (chord(mid) < gapMM) lo = mid;
+    else hi = mid;
+  }
+  const trimmed = trimRunEnds(run, hi, hi);
+  if ('reason' in trimmed) {
+    const reason = trimmed.reason === 'arc'
+      ? 'the opening sits on an arc segment — convert it to a line, or open the gap in node edit'
+      : `the loop is too small for a ${gapMM} mm opening`;
+    return { doc, applied: false, reason };
+  }
+  return { doc: mapRun(doc, runId, () => trimmed.run), applied: true };
+}
+
+// makeNeonTubes turns freshly drawn strokes — typically text straight out of
+// the text tool — into bendable tubes in one step. It is the sequence an
+// operator otherwise performs by hand, letter by letter, in this order:
+//
+//   1. WELD strokes whose ends meet into one tube (joinTouchingRuns). The
+//      default font draws 'P' as a stem and a bowl; the pattern books bend it
+//      as one tube (Blazek Book 1, 'P', single tube).
+//   2. OPEN every loop at its lowest vertex and, if asked, pull the two ends
+//      `openingGapMM` apart (breakOpen + openEndGap). Blazek opens the 'O' at
+//      the bottom, where the two double-backs sit side by side.
+//   2b. FOLD IN any bar that rests on the side of another tube with its other
+//      end free — 'E''s middle bar — as an out-and-back double-back on that
+//      tube (foldSpurIntoHost), so the letter stays one piece of glass.
+//   3. PULL BACK any remaining tube end that lands on the side of other glass
+//      — 'P''s bowl ends on its own stem — until it clears that glass by
+//      `clearanceMM`. Drawn that way it is a T-weld; as a tube end it has to
+//      stop short.
+//   4. Put an ELECTRODE on both ends of every tube that has none.
+//   5. Mark both ends DOUBLE-BACK, so the electrode folds behind the face.
+//
+// What it will not do, on purpose:
+//   - Touch channel-letter faces or jumpers; they are not tubes to bend.
+//   - Pull back an end that is merely NEAR other glass. Only an end that
+//     actually lands on it (within JOIN_TOUCH_DEFAULT_MM) is a T-junction;
+//     shortening a stroke because the next letter is close would move glass
+//     the operator drew.
+//   - Pull back an end on a run with arc segments (trimRunEnds would have to
+//     cut a chord), or re-electrode a run that already has electrodes. Both
+//     are counted in `notes` so the page can say so.
+//   - Round corners. A welded 'P' still has a sharp corner where stem meets
+//     bowl, and the validator will say so until a corner fillet exists.
+//
+// Idempotent: a second run finds nothing to weld, open, pull back, electrode
+// or mark, and returns the same doc reference.
+export type MakeNeonTubesOptions = {
+  /** Gap to leave between the two ends of an opened loop; null leaves them
+   *  touching (the operator opens the gap by hand). */
+  openingGapMM: number | null;
+  /** How far a pulled-back end must sit from the glass it landed on,
+   *  centreline to centreline. */
+  clearanceMM: number;
+};
+
+export type MakeNeonTubesResult = {
+  doc: DesignDoc;
+  /** The tubes that came out of it, for the page to select. */
+  runIds: string[];
+  welded: number;
+  loopsOpened: number;
+  endsPulledBack: number;
+  /** Bars spliced into the tube they rest on as an out-and-back double-back. */
+  spursFolded: number;
+  electrodesPlaced: number;
+  doublebacksMarked: number;
+  riseTurnsMarked: number;
+  /** Blocked-out links added between tips to keep a letter one tube. */
+  hiddenLinks: number;
+  notes: string[];
+  /** What this call did, in order, each with the manual way to do it. Also
+   *  appended to `doc.process_log` when anything changed. */
+  steps: ProcessStep[];
+};
+
+export const MAKE_NEON_TUBES_SOURCE = 'Make neon tubes';
+
+function pointToSegmentMM(p: [number, number], a: [number, number], b: [number, number]): number {
+  const dx = b[0] - a[0];
+  const dy = b[1] - a[1];
+  const len2 = dx * dx + dy * dy;
+  const t = len2 > 0 ? Math.max(0, Math.min(1, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / len2)) : 0;
+  return segLenMM(p, [a[0] + t * dx, a[1] + t * dy]);
+}
+
+// How far `end` of an open, arc-free run must be pulled back to clear the
+// glass it lands on. 0 when it does not land on any.
+function tJunctionPullBackMM(
+  doc: DesignDoc,
+  run: DesignRun,
+  end: 'head' | 'tail',
+  clearanceMM: number,
+): number {
+  const own = end === 'head' ? run.polyline.points : run.polyline.points.slice().reverse();
+  const cum: number[] = [0];
+  for (let i = 1; i < own.length; i++) cum.push(cum[i - 1] + segLenMM(own[i - 1], own[i]));
+  const total = cum[cum.length - 1];
+  // Everything the end could be resting on: every other run, and this run's
+  // own glass far enough along that it is not simply the tube leading here.
+  const ownWindow = 3 * clearanceMM;
+  const segs: [[number, number], [number, number]][] = [];
+  for (const other of doc.runs) {
+    if (other.id === run.id) continue;
+    const pts = flatRunPoints(other);
+    for (let i = 1; i < pts.length; i++) segs.push([pts[i - 1], pts[i]]);
+    if (other.polyline.closed && pts.length > 2) segs.push([pts[pts.length - 1], pts[0]]);
+  }
+  for (let i = 1; i < own.length; i++) {
+    if (cum[i - 1] >= ownWindow) segs.push([own[i - 1], own[i]]);
+  }
+  const clearOf = (p: [number, number]) => segs.reduce((m, [a, b]) => Math.min(m, pointToSegmentMM(p, a, b)), Infinity);
+  const at = (d: number): [number, number] => {
+    let i = 1;
+    while (i < own.length - 1 && cum[i] < d) i++;
+    const len = cum[i] - cum[i - 1];
+    const t = len > 0 ? (d - cum[i - 1]) / len : 0;
+    return [own[i - 1][0] + t * (own[i][0] - own[i - 1][0]), own[i - 1][1] + t * (own[i][1] - own[i - 1][1])];
+  };
+  if (clearOf(own[0]) > JOIN_TOUCH_DEFAULT_MM) return 0;
+  const limit = Math.min(ownWindow, total / 2);
+  const step = 0.25;
+  for (let s = step; s <= limit; s += step) {
+    if (clearOf(at(s)) >= clearanceMM) return s;
+  }
+  return 0;
+}
+
+const END_ON_JUNCTION_MULT = 1.25;
+const END_HEIGHT_WEIGHT = 0.05;
+
+// planSingleTubes — route one tube through every stroke of a letter.
+//
+// Blazek's SINGLE TUBE pages (Book 1: A, E, H, K, R, T, Y …) all do the same
+// thing: the tube covers every stroke of the letter in one pass, and where
+// the strokes cannot be drawn without lifting the pen it runs out along a
+// piece and DOUBLES BACK behind it. He doubles as little glass as he can —
+// the bar of 'E', the lower halves of 'H''s uprights, half the top of 'T' —
+// and a doubled piece that would land on other glass stops short of it
+// ('A''s crossbar, 'R''s bowl).
+//
+// That is the route-inspection problem with free ends. The strokes of one
+// letter become a graph (nodes where ends meet ends or sides, edges the glass
+// between), and the route is the shortest walk that covers every edge, an
+// edge being walked at most twice. Letters are small, so it is searched
+// exhaustively.
+//
+// Only plain strokes take part: open, arc-free, no electrodes or marks. A
+// letter the search cannot finish is left for joinTouchingRuns below.
+type PlanEdge = { a: number; b: number; pts: [number, number][]; len: number; hidden?: boolean };
+
+/** A hidden link may be at most this many clearances long. */
+const HIDDEN_LINK_MAX_MULT = 5;
+/** A stroke group shorter than this many clearances is a dot: it cannot be a
+ *  tube of its own and is tied to the nearest glass by a hidden link. */
+const DOT_MAX_MULT = 3;
+
+function planSingleTubes(
+  doc: DesignDoc,
+  ids: readonly string[],
+  clearanceMM: number,
+): { doc: DesignDoc; merged: number; doubled: number; planned: { id: string; from: string[]; doubled: number; links: number }[] } {
+  // Twice the weld tolerance: the default font draws 'A''s crossbar 1.4 mm
+  // short of each leg, which at any tube size is glass in glass. Kept small
+  // so two strokes that merely run close are not treated as joined.
+  const tol = JOIN_TOUCH_DEFAULT_MM * 2;
+  const plain = (r: DesignRun) =>
+    !r.polyline.closed && !runHasArcs(r) && r.polyline.points.length >= 2 &&
+    !(r.electrodes?.length || r.annotations?.length || r.blockouts?.length || r.bends?.length);
+  const strokes = doc.runs.filter((r) => ids.includes(r.id) && plain(r));
+  const none = { doc, merged: 0, doubled: 0, planned: [] };
+  if (strokes.length < 2) return none;
+  const polyLen = (pts: [number, number][]) => {
+    let t = 0;
+    for (let i = 1; i < pts.length; i++) t += segLenMM(pts[i - 1], pts[i]);
+    return t;
+  };
+
+  // 1a. Where two strokes CROSS, both are cut: a crossing is a junction of
+  // four arms ('t', 'f', '4', 'X').
+  type Cut = { seg: number; t: number; p: [number, number] };
+  const crossCuts = new Map<string, Cut[]>();
+  for (let i = 0; i < strokes.length; i++)
+    for (let j = i + 1; j < strokes.length; j++) {
+      const A = strokes[i].polyline.points;
+      const B = strokes[j].polyline.points;
+      for (let a = 0; a < A.length - 1; a++)
+        for (let b = 0; b < B.length - 1; b++) {
+          const rx = A[a + 1][0] - A[a][0];
+          const ry = A[a + 1][1] - A[a][1];
+          const sx = B[b + 1][0] - B[b][0];
+          const sy = B[b + 1][1] - B[b][1];
+          const den = rx * sy - ry * sx;
+          if (Math.abs(den) < 1e-9) continue;
+          const t = ((B[b][0] - A[a][0]) * sy - (B[b][1] - A[a][1]) * sx) / den;
+          const u = ((B[b][0] - A[a][0]) * ry - (B[b][1] - A[a][1]) * rx) / den;
+          if (t <= 0 || t >= 1 || u <= 0 || u >= 1) continue;
+          const p: [number, number] = [A[a][0] + t * rx, A[a][1] + t * ry];
+          // A crossing right at a stroke's end is an end landing on a side,
+          // which the next step already handles.
+          if ([A[0], A[A.length - 1], B[0], B[B.length - 1]].some((e) => segLenMM(e, p) <= tol)) continue;
+          crossCuts.set(strokes[i].id, [...(crossCuts.get(strokes[i].id) ?? []), { seg: a, t, p }]);
+          crossCuts.set(strokes[j].id, [...(crossCuts.get(strokes[j].id) ?? []), { seg: b, t: u, p }]);
+        }
+    }
+
+  // 1b. Split each stroke where another stroke's end lands on its side.
+  const split = strokes.map((st) => {
+    const pts = st.polyline.points.map((q) => [q[0], q[1]] as [number, number]);
+    const cuts: Cut[] = [...(crossCuts.get(st.id) ?? [])];
+    for (const other of strokes) {
+      if (other.id === st.id) continue;
+      const op = other.polyline.points;
+      for (const e of [op[0], op[op.length - 1]]) {
+        if (segLenMM(e, pts[0]) <= tol || segLenMM(e, pts[pts.length - 1]) <= tol) continue;
+        for (let k = 0; k < pts.length - 1; k++) {
+          if (pointToSegmentMM(e, pts[k], pts[k + 1]) > tol) continue;
+          if (segLenMM(e, pts[k]) <= tol || segLenMM(e, pts[k + 1]) <= tol) {
+            // Lands on an existing vertex: that vertex becomes a node.
+            cuts.push({ seg: segLenMM(e, pts[k]) <= tol ? k : k + 1, t: 0, p: segLenMM(e, pts[k]) <= tol ? pts[k] : pts[k + 1] });
+          } else {
+            const l = segLenMM(pts[k], pts[k + 1]);
+            const t = ((e[0] - pts[k][0]) * (pts[k + 1][0] - pts[k][0]) + (e[1] - pts[k][1]) * (pts[k + 1][1] - pts[k][1])) / (l * l);
+            cuts.push({ seg: k, t, p: [pts[k][0] + t * (pts[k + 1][0] - pts[k][0]), pts[k][1] + t * (pts[k + 1][1] - pts[k][1])] });
+          }
+          break;
+        }
+      }
+    }
+    cuts.sort((x, y) => x.seg - y.seg || x.t - y.t);
+    // Walk the stroke, cutting it into pieces at each cut.
+    const pieces: [number, number][][] = [];
+    let cur: [number, number][] = [pts[0]];
+    let ci = 0;
+    for (let k = 0; k < pts.length - 1; k++) {
+      while (ci < cuts.length && cuts[ci].seg === k) {
+        const c = cuts[ci++];
+        if (segLenMM(c.p, cur[cur.length - 1]) > 1e-9) cur.push(c.p);
+        if (cur.length >= 2) {
+          pieces.push(cur);
+          cur = [c.p];
+        }
+      }
+      if (segLenMM(pts[k + 1], cur[cur.length - 1]) > 1e-9) cur.push(pts[k + 1]);
+    }
+    if (cur.length >= 2) pieces.push(cur);
+    return { id: st.id, pieces };
+  });
+
+  // 2. Nodes: piece ends clustered within tolerance.
+  const nodes: [number, number][] = [];
+  const nodeOf = (q: [number, number]) => {
+    for (let i = 0; i < nodes.length; i++) if (segLenMM(nodes[i], q) <= tol) return i;
+    nodes.push(q);
+    return nodes.length - 1;
+  };
+  const edges: (PlanEdge & { stroke: string })[] = [];
+  for (const st of split)
+    for (const pc of st.pieces) {
+      const a = nodeOf(pc[0]);
+      const b = nodeOf(pc[pc.length - 1]);
+      // Snap the piece's ends onto the shared node so the tube is continuous.
+      const pts = pc.slice();
+      pts[0] = nodes[a];
+      pts[pts.length - 1] = nodes[b];
+      edges.push({ a, b, pts, len: polyLen(pts), stroke: st.id });
+    }
+
+  // 3. Connected components of the graph.
+  const comp = nodes.map((_, i) => i);
+  const find = (i: number): number => (comp[i] === i ? i : (comp[i] = find(comp[i])));
+  for (const e of edges) comp[find(e.a)] = find(e.b);
+
+  // 3b. Hidden links (Blazek 'X': a blocked-out piece along the bottom joins
+  // the two diagonals into one tube). Candidates, all optional to the search:
+  //  - between two tips of the same letter, where a short dark link may cost
+  //    less glass than doubling two arms;
+  //  - from a dot ('i', 'j') to the nearest glass, since a dot cannot be a
+  //    tube of its own.
+  const realDegree = nodes.map(() => 0);
+  for (const e of edges) {
+    realDegree[e.a]++;
+    realDegree[e.b]++;
+  }
+  const linkMax = HIDDEN_LINK_MAX_MULT * clearanceMM;
+  const link = (a: number, b: number) =>
+    edges.push({ a, b, pts: [nodes[a], nodes[b]], len: segLenMM(nodes[a], nodes[b]), stroke: '', hidden: true });
+  const compLen = new Map<number, number>();
+  for (const e of edges) compLen.set(find(e.a), (compLen.get(find(e.a)) ?? 0) + e.len);
+  for (const [root, len] of [...compLen]) {
+    if (len >= DOT_MAX_MULT * clearanceMM) continue;
+    let bestPair: [number, number] | null = null;
+    let bestD = linkMax;
+    for (let a = 0; a < nodes.length; a++) {
+      if (find(a) !== root) continue;
+      for (let b = 0; b < nodes.length; b++) {
+        if (find(b) === root) continue;
+        const d = segLenMM(nodes[a], nodes[b]);
+        if (d < bestD) {
+          bestD = d;
+          bestPair = [a, b];
+        }
+      }
+    }
+    if (bestPair) {
+      link(bestPair[0], bestPair[1]);
+      comp[find(bestPair[0])] = find(bestPair[1]);
+    }
+  }
+  for (let a = 0; a < nodes.length; a++)
+    for (let b = a + 1; b < nodes.length; b++) {
+      if (realDegree[a] !== 1 || realDegree[b] !== 1 || find(a) !== find(b)) continue;
+      if (segLenMM(nodes[a], nodes[b]) > linkMax) continue;
+      if (edges.some((e) => !e.hidden && ((e.a === a && e.b === b) || (e.a === b && e.b === a)))) continue;
+      link(a, b);
+    }
+
+  let next = doc;
+  const out = { doc, merged: 0, doubled: 0, planned: [] as { id: string; from: string[]; doubled: number; links: number }[] };
+  const roots = [...new Set(edges.map((e) => find(e.a)))];
+  for (const root of roots) {
+    const es = edges.filter((e) => find(e.a) === root);
+    const from = [...new Set(es.filter((e) => !e.hidden).map((e) => e.stroke))];
+    if (from.length < 2 || es.length > 16) continue;
+    const need = es.filter((e) => !e.hidden).length;
+    const degree = new Map<number, number>();
+    for (const e of es) {
+      if (e.hidden) continue;
+      degree.set(e.a, (degree.get(e.a) ?? 0) + 1);
+      degree.set(e.b, (degree.get(e.b) ?? 0) + 1);
+    }
+    const odd = [...degree.keys()].filter((n) => degree.get(n)! % 2 === 1);
+    let starts = odd;
+    if (starts.length === 0) {
+      // A closed circuit ('B', 'D'): start at the lowest node, where the
+      // opening goes.
+      let low = [...degree.keys()][0];
+      for (const n of degree.keys()) if (nodes[n][1] > nodes[low][1]) low = n;
+      starts = [low];
+    }
+
+    // 4. Shortest covering walk, each edge at most twice. Walking an edge a
+    // second time anywhere but straight back is heavily penalised: only an
+    // immediate out-and-back is a double-back the glass can make cleanly.
+    type Step = { e: number; fwd: boolean };
+    let best: { cost: number; walk: Step[] } | null = null;
+    let budget = 400000;
+    const used = es.map(() => 0);
+    const walk: Step[] = [];
+    const total = es.reduce((t, e) => t + (e.hidden ? 0 : e.len), 0);
+    const dfs = (at: number, cost: number, covered: number) => {
+      if (budget-- <= 0) return;
+      if (best && cost >= best.cost) return;
+      if (covered === need) {
+        // Where the tube ENDS is worth some extra doubled glass, but not any
+        // amount. Both weights are ours, fitted to his pages:
+        //  - An end on a junction costs END_ON_JUNCTION_MULT clearances.
+        //    'A' ends on both feet with the crossbar doubled although
+        //    doubling part of a leg is 12 mm shorter; 'P' still ends at the
+        //    bowl, where the alternative would double half the stem.
+        //  - Higher ends are preferred at END_HEIGHT_WEIGHT mm of glass per
+        //    mm of height: 'H' finishes at the two tops with the lower
+        //    halves doubled, though the font's crossbar sits a little above
+        //    centre and the upper halves are 8 mm shorter.
+        let final = cost;
+        for (const n of [startNode, at]) {
+          if ((degree.get(n) ?? 0) > 1 && leaves > 0) final += END_ON_JUNCTION_MULT * clearanceMM;
+          final += nodes[n][1] * END_HEIGHT_WEIGHT;
+        }
+        if (!best || final < best.cost) best = { cost: final, walk: walk.slice() };
+        return;
+      }
+      for (let i = 0; i < es.length; i++) {
+        const e = es[i];
+        if (used[i] >= (e.hidden ? 1 : 2)) continue;
+        for (const fwd of [true, false]) {
+          if ((fwd ? e.a : e.b) !== at) continue;
+          if (e.a === e.b && !fwd) continue;
+          const prev = walk[walk.length - 1];
+          const immediate = !!prev && prev.e === i && prev.fwd !== fwd;
+          let penalty = used[i] === 1 && !immediate ? total * 10 : 0;
+          // Tie-break between equally short routes: the one that turns least
+          // at the junctions. On 'P' that is up the stem and round the bowl
+          // (ending at the bowl, as Blazek draws it), not round the bowl and
+          // back down the stem.
+          if (prev && !immediate) {
+            const pe = es[prev.e];
+            const pp = prev.fwd ? pe.pts : pe.pts.slice().reverse();
+            const cp = fwd ? e.pts : e.pts.slice().reverse();
+            const a0 = pp[pp.length - 2];
+            const a1 = pp[pp.length - 1];
+            const b1 = cp[1];
+            const la = segLenMM(a0, a1);
+            const lb = segLenMM(a1, b1);
+            if (la > 0 && lb > 0) {
+              const cos = ((a1[0] - a0[0]) * (b1[0] - a1[0]) + (a1[1] - a0[1]) * (b1[1] - a1[1])) / (la * lb);
+              penalty += Math.acos(Math.max(-1, Math.min(1, cos))) * 1e-3;
+            }
+          }
+          used[i]++;
+          walk.push({ e: i, fwd });
+          dfs(fwd ? e.b : e.a, cost + e.len + penalty, covered + (used[i] === 1 && !e.hidden ? 1 : 0));
+          walk.pop();
+          used[i]--;
+        }
+      }
+    };
+    const leaves = [...degree.values()].filter((d) => d === 1).length;
+    let startNode = starts[0];
+    for (const s0 of starts) {
+      startNode = s0;
+      dfs(s0, 0, 0);
+    }
+    const found = best as { cost: number; walk: Step[] } | null;
+    if (!found || found.cost >= total * 10) continue; // only reachable by a non-immediate retrace
+
+    // 5. Emit the tube. A doubled piece whose tip sits on other glass stops
+    // `clearanceMM` short of it.
+    const pts: [number, number][] = [];
+    const tips: number[] = [];
+    const dark: [number, number][] = [];
+    const push = (seq: [number, number][]) => {
+      for (const q of seq) if (pts.length === 0 || segLenMM(pts[pts.length - 1], q) > 1e-9) pts.push(q);
+    };
+    for (let i = 0; i < found.walk.length; i++) {
+      const st = found.walk[i];
+      const e = es[st.e];
+      let seq = st.fwd ? e.pts : e.pts.slice().reverse();
+      const nxt = found.walk[i + 1];
+      const outAndBack = !!nxt && nxt.e === st.e && nxt.fwd !== st.fwd;
+      if (outAndBack) {
+        const tipNode = st.fwd ? e.b : e.a;
+        if ((degree.get(tipNode) ?? 0) > 1 && e.len > clearanceMM * 1.5) {
+          const cut = trimRunEnds({ id: 'tmp', polyline: { points: seq, closed: false } }, 0, clearanceMM);
+          if ('run' in cut) seq = cut.run.polyline.points;
+        }
+        push(seq);
+        tips.push(pts.length - 1);
+        push(seq.slice(0, -1).reverse());
+        i++;
+      } else if (e.hidden) {
+        push([seq[0]]);
+        const startIdx = pts.length - 1;
+        push(seq);
+        dark.push([startIdx, pts.length - 1]);
+      } else push(seq);
+    }
+    // Drop vertices the route passes straight through. A crossing was made a
+    // vertex so the search could see it; left in the tube, the two passes
+    // would share that vertex, and the preview only lifts one tube over
+    // another where their SEGMENTS cross, not where they touch at a vertex.
+    {
+      const fixed = new Set<number>([0, pts.length - 1, ...tips, ...dark.flat()]);
+      const map: number[] = [];
+      const kept: [number, number][] = [];
+      for (let i = 0; i < pts.length; i++) {
+        let drop = false;
+        const isCrossing = [...crossCuts.values()].some((cs) => cs.some((c) => segLenMM(c.p, pts[i]) <= tol));
+        if (isCrossing && !fixed.has(i) && kept.length > 0 && i < pts.length - 1) {
+          const a = kept[kept.length - 1];
+          const b = pts[i];
+          const c = pts[i + 1];
+          const cross = (b[0] - a[0]) * (c[1] - b[1]) - (b[1] - a[1]) * (c[0] - b[0]);
+          const dot = (b[0] - a[0]) * (c[0] - b[0]) + (b[1] - a[1]) * (c[1] - b[1]);
+          drop = dot > 0 && Math.abs(cross) <= 1e-6 * (segLenMM(a, b) * segLenMM(b, c) + 1);
+        }
+        map.push(kept.length - (drop ? 1 : 0));
+        if (!drop) kept.push(pts[i]);
+      }
+      for (let t = 0; t < tips.length; t++) tips[t] = map[tips[t]];
+      for (const d of dark) {
+        d[0] = map[d[0]];
+        d[1] = map[d[1]];
+      }
+      pts.length = 0;
+      pts.push(...kept);
+    }
+    const keep = from[0];
+    next = {
+      ...next,
+      runs: next.runs
+        .filter((r) => r.id === keep || !from.includes(r.id))
+        .map((r) => {
+          if (r.id !== keep) return r;
+          const polyline = { ...r.polyline, points: pts, closed: false };
+          delete polyline.segment_types;
+          const withLinks = { ...r, polyline };
+          // The link is dark glass: blocked out, so it does not read as part
+          // of the letter. On an open run a live index is a vertex index, and
+          // a block-out darkens the glass LEADING INTO each vertex it names
+          // (blockoutSegments), so the piece a→b is the range (a+1)…b.
+          if (dark.length > 0)
+            withLinks.blockouts = dark.map(([a, b]) => ({ start_live_index: a + 1, end_live_index: b }));
+          return withLinks;
+        }),
+    };
+    for (const t of tips) next = placeAnnotation(next, keep, 'doubleback', t);
+    out.merged += from.length - 1;
+    out.doubled += tips.length;
+    out.planned.push({ id: keep, from, doubled: tips.length, links: dark.length });
+  }
+  out.doc = next;
+  return out;
+}
+
+// foldSpurIntoHost — one step of makeNeonTubes' "bar" handling.
+//
+// A SPUR is a stroke with one end resting on the SIDE of another tube and the
+// other end free: the middle bar of 'E', the stem of 'T'. The pattern books do
+// not bend it as a separate tube with its own two electrodes. They run the
+// host tube out along the bar to its tip, double back, and return behind the
+// front leg to carry on (Blazek Book 1, 'E', single tube: bends 1-2-3; Miller
+// p. 125, "the middle double-back of each is made first").
+//
+// So the spur is spliced into the host as an out-and-back: host vertices
+// [.., J, ..] become [.., J, s1 .. tip .. s1, J, ..], the tip is marked
+// double-back, and the spur run is removed. The splice is done with the
+// editor's own insertVertex + moveVertex so every index the host carries is
+// shifted by the code that already knows how.
+//
+// Returns the doc untouched when no spur qualifies. Deliberately narrow:
+//   - spur and host are both open, arc-free, and without electrodes;
+//   - the junction is on the host's side, not at one of its ends (ends that
+//     meet are a weld, and joinTouchingRuns has already made those);
+//   - the spur's other end touches nothing.
+function foldSpurIntoHost(
+  doc: DesignDoc,
+  ids: readonly string[],
+): { doc: DesignDoc; spurId: string; hostId: string; doubled: 'bar' | 'stub'; tip: [number, number] } | null {
+  const eligible = (r: DesignRun) =>
+    !r.polyline.closed && !isGeometricLoop(r) && !runHasArcs(r) && (r.electrodes ?? []).length === 0 &&
+    r.polyline.points.length >= 2;
+  const runs = doc.runs.filter((r) => ids.includes(r.id) && eligible(r));
+  // Distance from p to any glass other than `self`.
+  const clearOfOthers = (p: [number, number], self: DesignRun) => {
+    let best = Infinity;
+    for (const other of doc.runs) {
+      if (other.id === self.id) continue;
+      const pts = flatRunPoints(other);
+      for (let i = 1; i < pts.length; i++) best = Math.min(best, pointToSegmentMM(p, pts[i - 1], pts[i]));
+    }
+    return best;
+  };
+  for (const spur of runs) {
+    const sp = spur.polyline.points;
+    for (const atHead of [true, false]) {
+      const foot = atHead ? sp[0] : sp[sp.length - 1];
+      const free = atHead ? sp[sp.length - 1] : sp[0];
+      if (clearOfOthers(free, spur) <= JOIN_TOUCH_DEFAULT_MM) continue;
+      for (const host of runs) {
+        if (host.id === spur.id) continue;
+        const hp = host.polyline.points;
+        for (let k = 0; k < hp.length - 1; k++) {
+          if (pointToSegmentMM(foot, hp[k], hp[k + 1]) > JOIN_TOUCH_DEFAULT_MM) continue;
+          const len = segLenMM(hp[k], hp[k + 1]);
+          if (!(len > 0)) continue;
+          const t = ((foot[0] - hp[k][0]) * (hp[k + 1][0] - hp[k][0]) + (foot[1] - hp[k][1]) * (hp[k + 1][1] - hp[k][1])) / (len * len);
+          const onStart = segLenMM(foot, hp[k]) <= JOIN_TOUCH_DEFAULT_MM;
+          const onEnd = segLenMM(foot, hp[k + 1]) <= JOIN_TOUCH_DEFAULT_MM;
+          // A junction on one of the host's two ENDS is a weld, not a spur.
+          if ((onStart && k === 0) || (onEnd && k + 1 === hp.length - 1)) continue;
+
+          let next = doc;
+          let j: number; // host index of the junction vertex J
+          if (onStart) j = k;
+          else if (onEnd) j = k + 1;
+          else {
+            next = insertVertex(next, host.id, k, Math.max(0, Math.min(1, t)));
+            j = k + 1;
+          }
+          const hp2 = next.runs.find((r) => r.id === host.id)!.polyline.points;
+          const J = hp2[j];
+          // Three arms meet at J: the host's two sides and the spur. One
+          // tube has to run one of them twice, out and back — and the trade
+          // doubles the SHORT one ('E': the middle bar; 'n': the stub of
+          // stem above the arch; 'T': half of the top bar).
+          const pathLen = (pts: [number, number][]) => {
+            let t = 0;
+            for (let m = 1; m < pts.length; m++) t += segLenMM(pts[m - 1], pts[m]);
+            return t;
+          };
+          const headLen = pathLen(hp2.slice(0, j + 1));
+          const tailLen = pathLen(hp2.slice(j));
+          if (pathLen(sp) > Math.min(headLen, tailLen)) {
+            const plain = (r: DesignRun) =>
+              !(r.annotations?.length || r.blockouts?.length || r.bends?.length);
+            if (!plain(host) || !plain(spur)) continue;
+            const spurIn = atHead ? sp.slice(1).reverse() : sp.slice(0, -1);
+            const headShort = headLen <= tailLen;
+            const shortOut = headShort ? hp2.slice(0, j).reverse() : hp2.slice(j + 1);
+            const long = headShort ? hp2.slice(j + 1) : hp2.slice(0, j).reverse();
+            const pts: [number, number][] = [...spurIn, J, ...shortOut, ...shortOut.slice(0, -1).reverse(), J, ...long];
+            const tipIndex = spurIn.length + shortOut.length;
+            next = mapRun(next, host.id, (r) => {
+              const polyline = { ...r.polyline, points: pts };
+              delete polyline.segment_types;
+              return { ...r, polyline };
+            });
+            next = placeAnnotation(next, host.id, 'doubleback', tipIndex);
+            next = { ...next, runs: next.runs.filter((r) => r.id !== spur.id) };
+            return { doc: next, spurId: spur.id, hostId: host.id, doubled: 'stub' as const, tip: pts[tipIndex] };
+          }
+          // Spur vertices walking away from the junction, foot excluded.
+          const out = (atHead ? sp.slice(1) : sp.slice(0, -1).reverse());
+          const path: [number, number][] = [...out, ...out.slice(0, -1).reverse(), J];
+          for (let m = 0; m < path.length; m++) next = insertVertex(next, host.id, j, 0.5);
+          for (let m = 0; m < path.length; m++) next = moveVertex(next, host.id, j + 1 + m, path[m][0], path[m][1]);
+          next = placeAnnotation(next, host.id, 'doubleback', j + out.length);
+          next = { ...next, runs: next.runs.filter((r) => r.id !== spur.id) };
+          return { doc: next, spurId: spur.id, hostId: host.id, doubled: 'bar' as const, tip: out[out.length - 1] };
+        }
+      }
+    }
+  }
+  return null;
+}
+
+/** Legs meeting at less than this are a hairpin, marked double-back. */
+const HAIRPIN_APEX_DEG = 50;
+
+export function makeNeonTubes(
+  doc: DesignDoc,
+  runIds: readonly string[],
+  options: MakeNeonTubesOptions,
+): MakeNeonTubesResult {
+  const isTube = (r: DesignRun) => !r.is_channel_letter_face && r.kind !== 'jumper';
+  const wanted = doc.runs.filter((r) => runIds.includes(r.id) && isTube(r)).map((r) => r.id);
+  const result: MakeNeonTubesResult = {
+    doc,
+    runIds: [],
+    welded: 0,
+    loopsOpened: 0,
+    endsPulledBack: 0,
+    spursFolded: 0,
+    electrodesPlaced: 0,
+    doublebacksMarked: 0,
+    riseTurnsMarked: 0,
+    hiddenLinks: 0,
+    notes: [],
+    steps: [],
+  };
+  if (wanted.length === 0) return result;
+  const mm = (v: number) => `${Math.round(v * 100) / 100} mm`;
+  const at = (p: readonly [number, number]) => `(${Math.round(p[0] * 10) / 10}, ${Math.round(p[1] * 10) / 10})`;
+  const log = (tool: string, runId: string | undefined, did: string, manual: string) => {
+    result.steps.push({ source: MAKE_NEON_TUBES_SOURCE, tool, ...(runId ? { run_id: runId } : {}), did, manual });
+  };
+
+  const plan = planSingleTubes(doc, wanted, options.clearanceMM);
+  result.welded += plan.merged;
+  result.spursFolded += plan.doubled;
+  for (const pl of plan.planned) {
+    result.hiddenLinks += pl.links;
+    if (pl.links > 0)
+      log(
+        'Pen + Mark blockout',
+        pl.id,
+        `Joined strokes ${pl.from.join(', ')} into one tube, ${pl.id}, with ${pl.links} hidden link${pl.links === 1 ? '' : 's'}: a straight piece of glass between two tips that is not part of the letter, blocked out so it stays dark. A link is used where it costs less glass than doubling back, and to tie a dot to its stem.`,
+        `With the Pen, redraw the strokes as one path, clicking straight from one tip to the next where the link goes, and press Enter. Then "Mark blockout" and click the two ends of the link.`,
+      );
+    if (pl.doubled === 0 && pl.links > 0) continue;
+    if (pl.doubled === 0)
+      log(
+        'Join touching runs',
+        pl.id,
+        `Welded strokes ${pl.from.join(', ')} end to end into one tube, ${pl.id}.`,
+        `Select tool: Shift-click strokes ${pl.from.join(', ')}. In the sidebar, leave Gap at ${JOIN_TOUCH_DEFAULT_MM} mm and click "Join touching runs".`,
+      );
+    else
+      log(
+        'Pen (redraw)',
+        pl.id,
+        `Routed one tube, ${pl.id}, through strokes ${pl.from.join(', ')}. They cannot be drawn in one pass without lifting the pen, so the tube runs out along the shortest ${pl.doubled === 1 ? 'piece' : `${pl.doubled} pieces`} and doubles back behind ${pl.doubled === 1 ? 'it' : 'them'}; a doubled piece that would land on other glass stops ${mm(options.clearanceMM)} short. Marked each tip double-back.`,
+        `There is no single tool for this. Note the end and junction points of the strokes from the rulers, delete them, then with Snap on use the Pen to click the whole path in order — when you reach the tip of a doubled piece, click back on the junction you came from and carry on — and press Enter. Then "Mark double-back" and click each doubled tip.`,
+      );
+  }
+  const wantedAfterPlan = wanted.filter((id) => plan.doc.runs.some((r) => r.id === id));
+  const welded = joinTouchingRuns(plan.doc, wantedAfterPlan);
+  let next = welded.doc;
+  result.welded += welded.joined;
+  let ids = wantedAfterPlan.filter((id) => next.runs.some((r) => r.id === id));
+  if (welded.joined > 0) {
+    const gone = wantedAfterPlan.filter((id) => !ids.includes(id));
+    log(
+      'Join touching runs',
+      undefined,
+      `Welded ${welded.joined} joint${welded.joined === 1 ? '' : 's'} where stroke ends meet: ${wantedAfterPlan.length} strokes became ${ids.length} (${gone.join(', ')} merged into ${ids.join(', ')}).`,
+      `Select tool: Shift-click the strokes of one letter (or drag a box around them). In the sidebar, leave Gap at ${JOIN_TOUCH_DEFAULT_MM} mm and click "Join touching runs".`,
+    );
+  }
+  // Bars before ends: a spur folded into its host changes which tube ends
+  // exist, so it has to happen before anything is pulled back or electroded.
+  for (let guard = 0; guard < ids.length + 1; guard++) {
+    const folded = foldSpurIntoHost(next, ids);
+    if (!folded) break;
+    const spur = next.runs.find((r) => r.id === folded.spurId)!;
+    const sp = spur.polyline.points;
+    next = folded.doc;
+    ids = ids.filter((id) => id !== folded.spurId);
+    result.spursFolded++;
+    log(
+      'Pen (redraw)',
+      folded.hostId,
+      folded.doubled === 'bar'
+        ? `Folded bar ${folded.spurId} ${at(sp[0])}–${at(sp[sp.length - 1])} into ${folded.hostId} as an out-and-back leg: the tube runs out to the bar's tip, doubles back, and returns along the same line. Marked the tip double-back and removed ${folded.spurId}.`
+        : `Joined ${folded.spurId} onto the side of ${folded.hostId} as one tube. Three arms meet where they touch, and the shortest is the piece of ${folded.hostId} ending at ${at(folded.tip)}, so the tube runs out to that tip, doubles back, and carries on. Marked the tip double-back and removed ${folded.spurId}.`,
+      `There is no single tool for this. Note the corner points of ${folded.hostId} and the two ends of the bar from the rulers, delete both runs, then with Snap on use the Pen to click the whole path in order — along the tube to where the bar meets it, out to the bar's tip, back to the same meeting point, and on to the end — and press Enter. Then "Mark double-back" and click the bar's tip.`,
+    );
+  }
+  result.runIds = ids;
+
+  let keptElectrodes = 0;
+  const hadElectrodesBefore = new Set(
+    next.runs.filter((r) => ids.includes(r.id) && (r.electrodes ?? []).length > 0).map((r) => r.id),
+  );
+  let arcEnds = 0;
+  for (const id of ids) {
+    let run = next.runs.find((r) => r.id === id)!;
+    const hadElectrodes = (run.electrodes ?? []).length > 0;
+    let openedHere = false;
+
+    if (run.polyline.closed || isGeometricLoop(run)) {
+      if (hadElectrodes) {
+        // The operator has already said where this loop's glass starts and
+        // stops. Opening it somewhere else would overrule them.
+        keptElectrodes++;
+        continue;
+      }
+      const pts = run.polyline.points;
+      let lowest = 0;
+      for (let i = 1; i < pts.length; i++) if (pts[i][1] > pts[lowest][1]) lowest = i;
+      next = breakOpen(next, id, lowest);
+      openedHere = true;
+      result.loopsOpened++;
+      result.electrodesPlaced += 2;
+      log(
+        'Break/Move Opening',
+        id,
+        `Opened the closed loop ${id} at its lowest point ${at(pts[lowest])} and put an electrode on each of the two new ends.`,
+        `Click "Break/Move Opening", then click the loop at the bottom, on the vertex nearest ${at(pts[lowest])}.`,
+      );
+      if (options.openingGapMM != null && options.openingGapMM > 0) {
+        const gap = openEndGap(next, id, options.openingGapMM);
+        next = gap.doc;
+        if (!gap.applied) result.notes.push(`${id}: opened with the ends touching — ${gap.reason}`);
+        else
+          log(
+            'Break/Move Opening (gap prompt)',
+            id,
+            `Trimmed both new ends of ${id} back equally so they sit ${mm(options.openingGapMM)} apart.`,
+            `Answer OK when Break/Move Opening asks about the default gap. By hand: "Node edit", then drag each end vertex back along the tube until the two ends are ${mm(options.openingGapMM)} apart.`,
+          );
+      }
+    } else {
+      for (const end of ['tail', 'head'] as const) {
+        run = next.runs.find((r) => r.id === id)!;
+        if (runHasArcs(run)) {
+          if (tJunctionPullBackMM(next, { ...run, polyline: { ...run.polyline, points: flatRunPoints(run) } }, end, options.clearanceMM) > 0) arcEnds++;
+          continue;
+        }
+        const pull = tJunctionPullBackMM(next, run, end, options.clearanceMM);
+        if (pull <= 0) continue;
+        const trimmed = trimRunEnds(run, end === 'head' ? pull : 0, end === 'tail' ? pull : 0);
+        if ('reason' in trimmed) continue;
+        next = mapRun(next, id, () => trimmed.run);
+        result.endsPulledBack++;
+        log(
+          'Node edit',
+          id,
+          `Pulled the ${end === 'head' ? 'first' : 'last'} end of ${id} back ${mm(pull)} along the tube so it clears the glass it was drawn touching by ${mm(options.clearanceMM)}.`,
+          `"Node edit", click ${id}, then drag its ${end === 'head' ? 'first' : 'last'} end vertex back along the tube until it is ${mm(options.clearanceMM)} from the other glass (delete any vertices it passes).`,
+        );
+      }
+      run = next.runs.find((r) => r.id === id)!;
+      if (hadElectrodes) {
+        keptElectrodes++;
+      } else {
+        const last = run.polyline.points.length - 1;
+        next = mapRun(next, id, (r) => ({ ...r, electrodes: [{ point_index: 0 }, { point_index: last }] }));
+        result.electrodesPlaced += 2;
+        log(
+          'Place electrode',
+          id,
+          `Put an electrode on each end of ${id}: ${at(run.polyline.points[0])} and ${at(run.polyline.points[last])}.`,
+          `Select ${id}, click "Place electrode", then click on the tube just inside each end.`,
+        );
+      }
+    }
+
+    // End marks. A loop that was just opened ends in two double-backs side
+    // by side (Blazek 'O', bends 2 and 3). Every other end is a rise turn:
+    // one quarter turn away from the face, electrode straight back at the
+    // wall (his 'P', 'E', 'T', 'H' ends). On an open run a live index is a
+    // raw vertex index.
+    run = next.runs.find((r) => r.id === id)!;
+    if (run.polyline.closed) continue;
+    // Only ends this call put an electrode on get marked. A run that came in
+    // with electrodes is the operator's (or an earlier pass's) finished work.
+    if (hadElectrodes) continue;
+    const endKind = openedHere ? 'doubleback' : 'rise_turn';
+    const last = run.polyline.points.length - 1;
+    let markedHere = 0;
+    for (const idx of [0, last]) {
+      if (!(run.electrodes ?? []).some((e) => e.point_index === idx)) continue;
+      const cur = next.runs.find((r) => r.id === id)!;
+      if ((cur.annotations ?? []).some((a) => a.kind === endKind && a.live_index === idx)) continue;
+      next = placeAnnotation(next, id, endKind, idx);
+      if (endKind === 'doubleback') result.doublebacksMarked++;
+      else result.riseTurnsMarked++;
+      markedHere++;
+    }
+    if (markedHere > 0)
+      log(
+        endKind === 'doubleback' ? 'Mark double-back' : 'Mark rise turn',
+        id,
+        endKind === 'doubleback'
+          ? `Marked ${markedHere === 2 ? 'both ends' : 'one end'} of ${id} double-back: each end folds behind the tube so the two folds sit side by side at the opening.`
+          : `Marked ${markedHere === 2 ? 'both ends' : 'one end'} of ${id} as a rise turn: the end turns away from the face and the electrode points straight back at the wall.`,
+        `Select ${id}, click "${endKind === 'doubleback' ? 'Mark double-back' : 'Mark rise turn'}", then click on the tube at each end.`,
+      );
+  }
+  // Hairpin apexes. Blazek labels the points of 'A', 'M', 'N', 'V' and 'W'
+  // "DB": a corner that sharp is bent as a double-back. The angle is ours —
+  // his pages give none — set between those apexes (21°–42° in the default
+  // font) and the corners of 'Z' (56°), which he calls a "Z bend".
+  for (const id of ids) {
+    if (hadElectrodesBefore.has(id)) continue;
+    const run = next.runs.find((r) => r.id === id);
+    if (!run || run.polyline.closed || runHasArcs(run)) continue;
+    const pts = run.polyline.points;
+    let apexes = 0;
+    for (let i = 1; i < pts.length - 1; i++) {
+      const la = segLenMM(pts[i - 1], pts[i]);
+      const lb = segLenMM(pts[i], pts[i + 1]);
+      // Legs shorter than a tube are curve samples, not the arms of a hairpin.
+      if (la < options.clearanceMM || lb < options.clearanceMM) continue;
+      const cos =
+        ((pts[i - 1][0] - pts[i][0]) * (pts[i + 1][0] - pts[i][0]) + (pts[i - 1][1] - pts[i][1]) * (pts[i + 1][1] - pts[i][1])) /
+        (la * lb);
+      if (cos < Math.cos((HAIRPIN_APEX_DEG * Math.PI) / 180)) continue;
+      const cur = next.runs.find((r) => r.id === id)!;
+      if ((cur.annotations ?? []).some((a) => a.kind === 'doubleback' && a.live_index === i)) continue;
+      next = placeAnnotation(next, id, 'doubleback', i);
+      result.doublebacksMarked++;
+      apexes++;
+    }
+    if (apexes > 0)
+      log(
+        'Mark double-back (apex)',
+        id,
+        `Marked ${apexes} hairpin ${apexes === 1 ? 'apex' : 'apexes'} of ${id} double-back: the two legs meet at less than ${HAIRPIN_APEX_DEG}°, which is bent as a double-back, not a plain corner.`,
+        `Select ${id}, click "Mark double-back", then click each sharp point of the letter.`,
+      );
+  }
+  if (keptElectrodes > 0) {
+    result.notes.push(`${keptElectrodes} run${keptElectrodes === 1 ? ' already has' : 's already have'} electrodes and kept them`);
+  }
+  if (arcEnds > 0) {
+    result.notes.push(`${arcEnds} end${arcEnds === 1 ? '' : 's'} on arc segments still touch other glass — pull back in node edit`);
+  }
+  const changed =
+    result.welded + result.loopsOpened + result.endsPulledBack + result.spursFolded + result.electrodesPlaced +
+      result.doublebacksMarked + result.riseTurnsMarked > 0;
+  result.doc = changed ? { ...next, process_log: [...(doc.process_log ?? []), ...result.steps] } : doc;
+  if (!changed) result.steps = [];
+  return result;
+}
+
+/** The process log as a Markdown document, for export and for teaching. */
+export function processLogToMarkdown(doc: DesignDoc, title: string): string {
+  const steps = doc.process_log ?? [];
+  const lines = [`# ${title}`, '', `${steps.length} step${steps.length === 1 ? '' : 's'} recorded by automated actions on this drawing. Each step says what was done and how to do the same thing by hand. Run names are as they were when the step ran.`, ''];
+  steps.forEach((s, i) => {
+    lines.push(`## ${i + 1}. ${s.tool}${s.run_id ? ` (${s.run_id})` : ''}`, '', `- Done by: ${s.source}`, `- What it did: ${s.did}`, `- By hand: ${s.manual}`, '');
+  });
+  return lines.join('\n');
+}
+
+// trimRunEnds cuts `headMM` of glass off the start of an OPEN run and
+// `tailMM` off its end, measured along the tube, and returns the shortened
+// run with everything that indexes its points carried across. It is the one
+// place that knows how — openEndGap and makeNeonTubes both go through it.
+//
+// Declines (returning a reason, never a guess) when:
+//   - 'arc'   — the glass being cut is an arc segment. A cut point is a
+//               linear interpolation of p[i] -> p[i+1], i.e. of the CHORD; on
+//               an arc that is up to a quarter of the chord off the tube
+//               (same refusal, same reason, as insertDoubleback).
+//   - 'short' — the two cuts would meet or cross.
+//
+// Field walk (CLAUDE.md → Recurring bug classes → 1). With the head cut on
+// old segment a and the tail cut on old segment b, the new walk is
+// [P, old a+1 .. old b, Q]:
+//   - segment_types: new segment j is old segment a + j, so slice(a, b + 1).
+//     Only line segments are shortened, so no arc changes shape or side.
+//   - electrodes / annotations / bends: old vertex i maps to i - a, clamped
+//     onto the new ends. One that sat on trimmed glass moves to the cut end —
+//     which is where an end electrode belongs.
+//   - blockouts: same remap; a span that sat wholly on trimmed glass has
+//     nothing left to paint and is dropped.
+//   - classification fields, id, colour, diameter: same run, untouched.
+// Live indices are treated as raw vertex indices, which holds for every open
+// run (runArcs walks the whole polyline).
+function trimRunEnds(
+  run: DesignRun,
+  headMM: number,
+  tailMM: number,
+): { run: DesignRun } | { reason: 'arc' | 'short' } {
+  const pts = run.polyline.points;
+  const last = pts.length - 1;
+  if (run.polyline.closed || last < 1) return { reason: 'short' };
+  const cum: number[] = [0];
+  for (let i = 0; i < last; i++) cum.push(cum[i] + segLenMM(pts[i], pts[i + 1]));
+  const total = cum[last];
+  if (headMM < 0 || tailMM < 0 || headMM + tailMM >= total) return { reason: 'short' };
+
+  // at(d) — the point d mm along the walk and the segment it is on.
+  const at = (d: number): { seg: number; p: [number, number] } => {
+    let seg = 0;
+    while (seg < last - 1 && cum[seg + 1] < d) seg++;
+    const len = cum[seg + 1] - cum[seg];
+    const t = len > 0 ? Math.max(0, Math.min(1, (d - cum[seg]) / len)) : 0;
+    const p0 = pts[seg];
+    const p1 = pts[seg + 1];
+    return { seg, p: [p0[0] + t * (p1[0] - p0[0]), p0[1] + t * (p1[1] - p0[1])] };
+  };
+  const head = headMM > 0 ? at(headMM) : { seg: 0, p: pts[0] };
+  const tail = tailMM > 0 ? at(total - tailMM) : { seg: last - 1, p: pts[last] };
+  let a = head.seg;
+  let b = tail.seg;
+  if (headMM > 0) {
+    for (let i = 0; i <= a; i++) if (isArcKind(segmentTypeAt(run, i))) return { reason: 'arc' };
+  }
+  if (tailMM > 0) {
+    for (let i = b; i < last; i++) if (isArcKind(segmentTypeAt(run, i))) return { reason: 'arc' };
+  }
+  // A cut that lands on a vertex must not leave a zero-length segment beside
+  // it: let that vertex BE the new end instead of a neighbour of it.
+  if (segLenMM(head.p, pts[a + 1]) < COINCIDENT_MM) a += 1;
+  if (segLenMM(tail.p, pts[b]) < COINCIDENT_MM) b -= 1;
+  if (b < a) return { reason: 'short' };
+
+  const newPts: [number, number][] = [head.p, ...pts.slice(a + 1, b + 1), tail.p];
+  const newLast = newPts.length - 1;
+  const remap = (i: number) => Math.max(0, Math.min(newLast, i - a));
+
+  const polyline = { ...run.polyline, points: newPts, closed: false };
+  if (run.polyline.segment_types) {
+    const types: SegmentKind[] = [];
+    for (let j = a; j <= b; j++) types.push(segmentTypeAt(run, j));
+    polyline.segment_types = types;
+  }
+  const out: DesignRun = { ...run, polyline };
+  if (run.electrodes) {
+    out.electrodes = run.electrodes.map((e) => ({ ...e, point_index: remap(e.point_index) }));
+  }
+  if (run.annotations) {
+    out.annotations = run.annotations.map((x) => ({ ...x, live_index: remap(x.live_index) }));
+  }
+  if (run.bends) {
+    out.bends = run.bends.map((x) => ({ ...x, live_index: remap(x.live_index) }));
+  }
+  if (run.blockouts) {
+    out.blockouts = run.blockouts
+      .map((x) => ({
+        was: x.start_live_index !== x.end_live_index,
+        b: { ...x, start_live_index: remap(x.start_live_index), end_live_index: remap(x.end_live_index) },
+      }))
+      .filter((x) => !(x.was && x.b.start_live_index === x.b.end_live_index))
+      .map((x) => x.b);
+  }
+  return { run: out };
 }
 
 // breakOpenMarks carries `src`'s marks onto breakOpen's output walk (Tier 3

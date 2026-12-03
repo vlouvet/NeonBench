@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { DesignDoc, DesignRun, SegmentKind } from '../api';
 import * as ops from './docOps';
 import { rectToPoints } from './shapes/rect';
+import { hersheyTextToRuns } from './hershey/text';
 import { circleToPoints } from './shapes/circle';
 import {
   flatRunPoints,
@@ -1797,6 +1798,408 @@ describe('channel-letter polish ops (Tier 3 #26)', () => {
 // invariant lives in moveOpeningMarks.test.ts). breakOpen still carries it
 // verbatim, which is only right when the walk starts where it did before
 // (vertexIndex 0 on an electrode-less loop, as the test below uses).
+describe('openEndGap', () => {
+  const dist = (p: [number, number], q: [number, number]) => Math.hypot(p[0] - q[0], p[1] - q[1]);
+  const pathLen = (pts: [number, number][]) =>
+    pts.slice(1).reduce((sum, p, i) => sum + dist(pts[i], p), 0);
+
+  // The real thing: the default font's 'O', inserted the way the text tool
+  // inserts it (open, ends coincident), then broken open at its lowest vertex.
+  function brokenO(): { doc: DesignDoc; before: [number, number][] } {
+    const [o] = hersheyTextToRuns({ text: 'O', font: 'rowmans', capHeightMM: 100, originX: 0, originY: 0 });
+    let bottom = 0;
+    o.points.forEach((p, i) => {
+      if (p[1] > o.points[bottom][1]) bottom = i;
+    });
+    const doc: DesignDoc = {
+      version: 1,
+      view_box_mm: [0, 0, 1000, 500],
+      runs: [{ id: 'o', polyline: { points: o.points, closed: false }, tube_diameter_mm: 12 }],
+    };
+    const broken = ops.breakOpen(doc, 'o', bottom);
+    return { doc: broken, before: broken.runs[0].polyline.points };
+  }
+
+  it("opens the default font's O to exactly the requested gap, trimming both ends equally", () => {
+    const { doc, before } = brokenO();
+    // Negative control: straight out of breakOpen the ends are the same point.
+    expect(dist(before[0], before[before.length - 1])).toBe(0);
+
+    const result = ops.openEndGap(doc, 'o', 6.35);
+    expect(result.applied).toBe(true);
+    const run = result.doc.runs[0];
+    const after = run.polyline.points;
+    expect(run.polyline.closed).toBe(false);
+    expect(dist(after[0], after[after.length - 1])).toBeCloseTo(6.35, 6);
+
+    // Geometric invariant: every surviving vertex is an original vertex, in
+    // order, and only the two cut ends are new — nothing between them moved.
+    const interior = after.slice(1, -1);
+    const start = before.findIndex((p) => p[0] === interior[0][0] && p[1] === interior[0][1]);
+    expect(start).toBeGreaterThan(0);
+    expect(interior).toEqual(before.slice(start, start + interior.length));
+    // Each cut end lies on the original segment next to it, so the glass that
+    // remains is the original path minus the same length off each end.
+    const headCut = dist(after[0], before[start]);
+    const tailCut = dist(after[after.length - 1], before[start + interior.length - 1]);
+    const headTrim = pathLen(before.slice(0, start + 1)) - headCut;
+    const tailTrim = pathLen(before.slice(start + interior.length - 1)) - tailCut;
+    expect(headTrim).toBeGreaterThan(0);
+    expect(headTrim).toBeCloseTo(tailTrim, 6);
+    expect(pathLen(after)).toBeCloseTo(pathLen(before) - headTrim - tailTrim, 6);
+
+    // Electrodes stay on the two ends of the tube.
+    expect(run.electrodes).toEqual([{ point_index: 0 }, { point_index: after.length - 1 }]);
+  });
+
+  it('measures the gap straight across a corner, not along the glass', () => {
+    const doc: DesignDoc = {
+      version: 1,
+      view_box_mm: [0, 0, 200, 200],
+      runs: [
+        {
+          id: 'sq',
+          polyline: { points: [[0, 0], [100, 0], [100, 100], [0, 100]], closed: true },
+          tube_diameter_mm: 12,
+        },
+      ],
+    };
+    const result = ops.openEndGap(ops.breakOpen(doc, 'sq', 0), 'sq', 10);
+    expect(result.applied).toBe(true);
+    const pts = result.doc.runs[0].polyline.points;
+    // Broken at the (0,0) corner: the ends back off along the two sides, and
+    // it takes 10/√2 of glass off each to put them 10 mm apart.
+    expect(pts[0][0]).toBeCloseTo(10 / Math.SQRT2, 6);
+    expect(pts[0][1]).toBeCloseTo(0, 9);
+    expect(pts[pts.length - 1][0]).toBeCloseTo(0, 9);
+    expect(pts[pts.length - 1][1]).toBeCloseTo(10 / Math.SQRT2, 6);
+    expect(pts.slice(1, -1)).toEqual([[100, 0], [100, 100], [0, 100]]);
+  });
+
+  it('keeps marks on the glass they were on and electrode housings on their ends', () => {
+    const { doc } = brokenO();
+    const n = doc.runs[0].polyline.points.length;
+    const marked: DesignDoc = {
+      ...doc,
+      runs: [
+        {
+          ...doc.runs[0],
+          electrodes: [{ point_index: 0, housing: 'h1' } as never, { point_index: n - 1 }],
+          annotations: [
+            { kind: 'support', live_index: 60 },
+            { kind: 'doubleback', live_index: 0 },
+            { kind: 'doubleback', live_index: n - 1 },
+          ],
+        },
+      ],
+    };
+    const anchor = marked.runs[0].polyline.points[60];
+    const result = ops.openEndGap(marked, 'o', 6.35);
+    const run = result.doc.runs[0];
+    const last = run.polyline.points.length - 1;
+    const [support, dbHead, dbTail] = run.annotations!;
+    expect(run.polyline.points[support.live_index]).toEqual(anchor);
+    expect(dbHead.live_index).toBe(0);
+    expect(dbTail.live_index).toBe(last);
+    expect(run.electrodes).toEqual([{ point_index: 0, housing: 'h1' }, { point_index: last }]);
+  });
+
+  it('declines, with a reason, anything that is not a freshly broken loop', () => {
+    const { doc } = brokenO();
+    const pts = doc.runs[0].polyline.points;
+    // Ends that do not meet.
+    const open: DesignDoc = {
+      ...doc,
+      runs: [{ ...doc.runs[0], polyline: { points: pts.slice(0, -3), closed: false }, electrodes: [] }],
+    };
+    const r1 = ops.openEndGap(open, 'o', 6.35);
+    expect(r1.applied).toBe(false);
+    expect(r1.doc).toBe(open);
+    // Electrodes somewhere other than the two ends.
+    const moved: DesignDoc = {
+      ...doc,
+      runs: [{ ...doc.runs[0], electrodes: [{ point_index: 0 }, { point_index: 40 }] }],
+    };
+    expect(ops.openEndGap(moved, 'o', 6.35).applied).toBe(false);
+    // A loop too small to hold the opening.
+    const tiny: DesignDoc = {
+      version: 1,
+      view_box_mm: [0, 0, 20, 20],
+      runs: [{ id: 't', polyline: { points: [[0, 0], [4, 0], [2, 3]], closed: true } }],
+    };
+    const r3 = ops.openEndGap(ops.breakOpen(tiny, 't', 0), 't', 6.35);
+    expect(r3.applied).toBe(false);
+    expect(r3.reason).toMatch(/too small/);
+    // An opening that would have to cut an arc segment.
+    const arcDoc: DesignDoc = {
+      version: 1,
+      view_box_mm: [0, 0, 300, 300],
+      runs: [
+        {
+          id: 'a',
+          polyline: {
+            points: [[0, 0], [100, 0], [100, 100], [0, 100]],
+            closed: true,
+            segment_types: ['arc', 'line', 'line', 'line'],
+          },
+        },
+      ],
+    };
+    const r4 = ops.openEndGap(ops.breakOpen(arcDoc, 'a', 0), 'a', 6.35);
+    expect(r4.applied).toBe(false);
+    expect(r4.reason).toMatch(/arc/);
+  });
+});
+
+describe('makeNeonTubes', () => {
+  const dist = (p: [number, number], q: [number, number]) => Math.hypot(p[0] - q[0], p[1] - q[1]);
+
+  // "OPEN" exactly as the text tool inserts it: ten open strokes.
+  function openDoc(): DesignDoc {
+    const strokes = hersheyTextToRuns({ text: 'OPEN', font: 'rowmans', capHeightMM: 100, originX: 300, originY: 300 });
+    return {
+      version: 1,
+      view_box_mm: [0, 0, 1000, 500],
+      runs: strokes.map((r, i) => ({
+        id: `text-${i + 1}`,
+        polyline: { points: r.points, closed: false },
+        tube_diameter_mm: 12,
+      })),
+    };
+  }
+  const opts = { openingGapMM: 6.35, clearanceMM: 14.5 };
+  const allIds = (d: DesignDoc) => d.runs.map((r) => r.id);
+
+  it('turns the ten strokes of OPEN into four tubes with an electrode on every end', () => {
+    const doc = openDoc();
+    expect(doc.runs.length).toBe(10);
+    const result = ops.makeNeonTubes(doc, allIds(doc), opts);
+    // O, P, E, N — one piece of glass per letter.
+    expect(result.doc.runs.length).toBe(4);
+    expect(result.runIds.length).toBe(4);
+    expect(result.welded).toBe(6);
+    expect(result.loopsOpened).toBe(1);
+    expect(result.spursFolded).toBe(1);
+    const kindsAt = (run: DesignRun, idx: number) =>
+      (run.annotations ?? []).filter((a) => a.live_index === idx).map((a) => a.kind);
+    result.doc.runs.forEach((run, n) => {
+      const last = run.polyline.points.length - 1;
+      expect(run.polyline.closed).toBe(false);
+      expect(run.electrodes?.map((e) => e.point_index).sort((a, b) => a - b)).toEqual([0, last]);
+      // The opened O ends in two double-backs; P, E and N end in rise turns.
+      const want = n === 0 ? 'doubleback' : 'rise_turn';
+      expect(kindsAt(run, 0)).toContain(want);
+      expect(kindsAt(run, last)).toContain(want);
+    });
+  });
+
+  it("bends the E as one tube along Blazek's path", () => {
+    // The E alone, as the text tool draws it: upright, top, middle, bottom.
+    const strokes = hersheyTextToRuns({ text: 'E', font: 'rowmans', capHeightMM: 100, originX: 0, originY: 100 });
+    const doc: DesignDoc = {
+      version: 1,
+      view_box_mm: [0, 0, 1000, 500],
+      runs: strokes.map((r, i) => ({ id: `text-${i + 1}`, polyline: { points: r.points, closed: false }, tube_diameter_mm: 12 })),
+    };
+    const [upright, top, middle, bottom] = doc.runs.map((r) => r.polyline.points);
+    const x0 = upright[0][0];
+    const yTop = top[0][1];
+    const yMid = middle[0][1];
+    const yBot = bottom[0][1];
+    const topTip = top[1];
+    const midTip = middle[1];
+    const botTip = bottom[1];
+    // Negative control: as drawn, the middle bar is its own stroke.
+    expect(doc.runs.length).toBe(4);
+
+    const result = ops.makeNeonTubes(doc, allIds(doc), opts);
+    expect(result.doc.runs.length).toBe(1);
+    expect(result.spursFolded).toBe(1);
+    const e = result.doc.runs[0];
+    const near = (p: [number, number], q: [number, number]) => {
+      expect(p[0]).toBeCloseTo(q[0], 6);
+      expect(p[1]).toBeCloseTo(q[1], 6);
+    };
+    // One tube from one bar tip to the other, running out and back along the
+    // middle bar on the way. Which tip it starts from is the weld's business.
+    const forward: [number, number][] = [
+      botTip, [x0, yBot], [x0, yMid], midTip, [x0, yMid], [x0, yTop], topTip,
+    ];
+    const startsAtBottom = Math.abs(e.polyline.points[0][1] - yBot) < 1e-6;
+    const want = startsAtBottom ? forward : forward.slice().reverse();
+    // Nothing is drawn outside the letter: no vertex left of the upright.
+    for (const p of e.polyline.points) expect(p[0]).toBeGreaterThanOrEqual(x0 - 1e-6);
+    expect(e.polyline.points.length).toBe(want.length);
+    e.polyline.points.forEach((p, i) => near(p, want[i]));
+    expect(e.electrodes?.map((x) => x.point_index)).toEqual([0, 6]);
+    // A double-back at the middle bar's tip, a rise turn on each end.
+    const kind = (k: string) => (e.annotations ?? []).filter((a) => a.kind === k).map((a) => a.live_index).sort((a, b) => a - b);
+    expect(kind('doubleback')).toEqual([3]);
+    expect(kind('rise_turn')).toEqual([0, 6]);
+  });
+
+  it('records every step with its manual equivalent, in the doc', () => {
+    const doc = openDoc();
+    // Negative control: a typed drawing has no log.
+    expect(doc.process_log).toBeUndefined();
+    const result = ops.makeNeonTubes(doc, allIds(doc), opts);
+    const log = result.doc.process_log ?? [];
+    expect(log).toEqual(result.steps);
+    expect(log.length).toBeGreaterThan(0);
+    for (const s of log) {
+      expect(s.source).toBe('Make neon tubes');
+      expect(s.did.length).toBeGreaterThan(10);
+      expect(s.manual.length).toBeGreaterThan(10);
+    }
+    // One step per kind of thing the counters say happened.
+    const tools = log.map((s) => s.tool);
+    expect(tools.filter((t) => t === 'Join touching runs').length).toBe(2); // P and N
+    expect(tools.filter((t) => t === 'Break/Move Opening').length).toBe(result.loopsOpened);
+    expect(tools.filter((t) => t === 'Pen (redraw)').length).toBe(result.spursFolded);
+    expect(tools.filter((t) => t === 'Node edit').length).toBe(result.endsPulledBack);
+    expect(tools.filter((t) => t === 'Mark double-back').length).toBe(1); // the O
+    expect(tools.filter((t) => t === 'Mark rise turn').length).toBe(3); // P, E, N
+    // A second click changes nothing and logs nothing.
+    const again = ops.makeNeonTubes(result.doc, allIds(result.doc), opts);
+    expect(again.doc).toBe(result.doc);
+    expect(again.steps).toEqual([]);
+    // Export names every step.
+    const md = ops.processLogToMarkdown(result.doc, 'OPEN');
+    expect(md.startsWith('# OPEN\n')).toBe(true);
+    expect(md.match(/^## /gm)?.length).toBe(log.length);
+    expect(md).toContain('By hand:');
+  });
+
+  // One capital of the default font, as typed, then through the button.
+  function letter(ch: string) {
+    const strokes = hersheyTextToRuns({ text: ch, font: 'rowmans', capHeightMM: 100, originX: 0, originY: 100 });
+    const doc: DesignDoc = {
+      version: 1,
+      view_box_mm: [0, 0, 1000, 500],
+      runs: strokes.map((r, i) => ({ id: `text-${i + 1}`, polyline: { points: r.points, closed: false }, tube_diameter_mm: 12 })),
+    };
+    const ys = strokes.flatMap((r) => r.points.map((q) => q[1]));
+    const made = ops.makeNeonTubes(doc, allIds(doc), opts).doc;
+    return { typed: doc, made, top: Math.min(...ys), bottom: Math.max(...ys) };
+  }
+  const marksOf = (run: DesignRun, kind: string) =>
+    (run.annotations ?? []).filter((a) => a.kind === kind).map((a) => a.live_index).sort((a, b) => a - b);
+
+  it("ends the A on its two feet and doubles the crossbar (Blazek Book 1 'A')", () => {
+    const { typed, made, bottom } = letter('A');
+    expect(typed.runs.length).toBe(3);
+    expect(made.runs.length).toBe(1);
+    const pts = made.runs[0].polyline.points;
+    const last = pts.length - 1;
+    // Both ends on the baseline: the feet.
+    expect(pts[0][1]).toBeCloseTo(bottom, 6);
+    expect(pts[last][1]).toBeCloseTo(bottom, 6);
+    // Two double-backs: the apex, and the crossbar's tip — which is on the
+    // crossbar's height and stops short of the far leg.
+    const dbs = marksOf(made.runs[0], 'doubleback').map((i) => pts[i]);
+    expect(dbs.length).toBe(2);
+    const crossY = typed.runs[2].polyline.points[0][1];
+    const tip = dbs.find((q) => Math.abs(q[1] - crossY) < 2)!; // junctions snap onto the legs
+    expect(tip).toBeDefined();
+    const [l, r] = typed.runs[2].polyline.points.map((q) => q[0]).sort((a, b) => a - b);
+    expect(Math.min(Math.abs(tip[0] - l), Math.abs(tip[0] - r))).toBeGreaterThan(10);
+    expect(marksOf(made.runs[0], 'rise_turn')).toEqual([0, last]);
+  });
+
+  it("ends the H at its two tops and doubles the lower halves (Blazek Book 1 'H')", () => {
+    const { made, top, bottom } = letter('H');
+    expect(made.runs.length).toBe(1);
+    const pts = made.runs[0].polyline.points;
+    expect(pts[0][1]).toBeCloseTo(top, 6);
+    expect(pts[pts.length - 1][1]).toBeCloseTo(top, 6);
+    const dbs = marksOf(made.runs[0], 'doubleback').map((i) => pts[i][1]);
+    expect(dbs.length).toBe(2);
+    for (const y of dbs) expect(y).toBeCloseTo(bottom, 6);
+  });
+
+  it('marks a hairpin apex double-back, and leaves a wider corner alone', () => {
+    const v = letter('V').made.runs[0];
+    expect(marksOf(v, 'doubleback')).toEqual([1]);
+    // W has three; Z's corners (about 56 degrees) are a Z bend, not a hairpin.
+    expect(marksOf(letter('W').made.runs[0], 'doubleback')).toEqual([1, 2, 3]);
+    expect(marksOf(letter('Z').made.runs[0], 'doubleback')).toEqual([]);
+    // L's right angle is nowhere near.
+    expect(marksOf(letter('L').made.runs[0], 'doubleback')).toEqual([]);
+  });
+
+  it('opens the O at the bottom with the requested gap', () => {
+    const doc = openDoc();
+    const bottom = Math.max(...doc.runs[0].polyline.points.map((p) => p[1]));
+    const o = ops.makeNeonTubes(doc, allIds(doc), opts).doc.runs[0];
+    const pts = o.polyline.points;
+    expect(dist(pts[0], pts[pts.length - 1])).toBeCloseTo(6.35, 6);
+    // Both ends sit at the bottom of the letter.
+    expect(bottom - pts[0][1]).toBeLessThan(1);
+    expect(bottom - pts[pts.length - 1][1]).toBeLessThan(1);
+    // Declining the gap leaves the ends touching.
+    const touching = ops.makeNeonTubes(doc, allIds(doc), { ...opts, openingGapMM: null }).doc.runs[0].polyline.points;
+    expect(dist(touching[0], touching[touching.length - 1])).toBe(0);
+  });
+
+  it("welds the P into one tube and pulls its bowl end back off the stem", () => {
+    const doc = openDoc();
+    // Negative control: as drawn, the bowl (text-3) ends ON the stem (text-2).
+    const stemX = doc.runs[1].polyline.points[0][0];
+    const bowl = doc.runs[2].polyline.points;
+    expect(Math.abs(bowl[bowl.length - 1][0] - stemX)).toBeLessThan(0.01);
+
+    const result = ops.makeNeonTubes(doc, ['text-2', 'text-3'], opts);
+    expect(result.welded).toBe(1);
+    expect(result.endsPulledBack).toBe(1);
+    const p = result.doc.runs.find((r) => r.id === 'text-2')!;
+    expect(result.doc.runs.some((r) => r.id === 'text-3')).toBe(false);
+    const pts = p.polyline.points;
+    // One end is the foot of the stem; the other is the bowl end, now clear
+    // of the stem by the requested clearance (within the 0.25 mm search step).
+    const ends = [pts[0], pts[pts.length - 1]];
+    const bowlEnd = ends.find((e) => Math.abs(e[0] - stemX) > 1)!;
+    expect(bowlEnd).toBeDefined();
+    expect(Math.abs(bowlEnd[0] - stemX)).toBeGreaterThanOrEqual(14.5);
+    expect(Math.abs(bowlEnd[0] - stemX)).toBeLessThan(15);
+    // Runs that were not asked for are untouched.
+    expect(result.doc.runs.find((r) => r.id === 'text-1')).toBe(doc.runs[0]);
+  });
+
+  it('is idempotent, and leaves a run that already has electrodes alone', () => {
+    const doc = openDoc();
+    const once = ops.makeNeonTubes(doc, allIds(doc), opts);
+    const twice = ops.makeNeonTubes(once.doc, allIds(once.doc), opts);
+    expect(twice.doc).toBe(once.doc);
+    expect(twice.welded + twice.loopsOpened + twice.endsPulledBack + twice.electrodesPlaced + twice.doublebacksMarked).toBe(0);
+
+    // An O the operator already put electrodes on is not re-opened.
+    const withElectrodes: DesignDoc = {
+      ...doc,
+      runs: [{ ...doc.runs[0], electrodes: [{ point_index: 10 }, { point_index: 20 }] }],
+    };
+    const kept = ops.makeNeonTubes(withElectrodes, ['text-1'], opts);
+    expect(kept.loopsOpened).toBe(0);
+    expect(kept.doc.runs[0].polyline.points).toEqual(doc.runs[0].polyline.points);
+    expect(kept.notes.join(' ')).toMatch(/already has electrodes/);
+  });
+
+  it('does not shorten an end that is merely near other glass', () => {
+    // Two parallel strokes 5 mm apart: close, but neither lands on the other.
+    const doc: DesignDoc = {
+      version: 1,
+      view_box_mm: [0, 0, 200, 200],
+      runs: [
+        { id: 'a', polyline: { points: [[0, 0], [100, 0]], closed: false } },
+        { id: 'b', polyline: { points: [[0, 5], [100, 5]], closed: false } },
+      ],
+    };
+    const result = ops.makeNeonTubes(doc, ['a', 'b'], opts);
+    expect(result.endsPulledBack).toBe(0);
+    expect(result.doc.runs[0].polyline.points).toEqual([[0, 0], [100, 0]]);
+    expect(result.doc.runs[1].polyline.points).toEqual([[0, 5], [100, 5]]);
+  });
+});
+
 describe('breakOpen', () => {
   function closedTriangleDoc(): DesignDoc {
     const runs: DesignRun[] = [

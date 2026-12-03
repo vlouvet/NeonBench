@@ -405,6 +405,9 @@ func markerStyle(kind string) (radius float64, lineType, label string) {
 		// the layer at zoom levels where text IS legible by the
 		// time they're staging the specific bend.
 		return markerRadiusDropBend, lineTypeDashed, "Drop"
+	case "rise_turn":
+		// A tube end that turns 90° away from the face (Blazek's rise turn).
+		return markerRadiusSupport, lineTypeContinuous, "Rise turn"
 	default:
 		return markerRadiusSupport, lineTypeContinuous, kind
 	}

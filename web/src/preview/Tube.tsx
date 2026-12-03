@@ -3,14 +3,12 @@ import * as THREE from 'three';
 import type { DesignRun } from '../api';
 import Electrode from './Electrode';
 import { EmissiveTubeMaterial } from './materials/EmissiveTubeMaterial';
-import { splitRunBySegments, type RunSegment } from './segment-split';
+import type { RunSegment } from './segment-split';
+import { pathLength } from './glass-path';
+import { crossingsBySegment, layoutRunGlass, segmentCentreline } from './tube-assembly';
 import {
   DEFAULT_TUBE_DIAMETER_MM,
   TUBE_RADIAL_SEGMENTS,
-  AUTO_CROSSING_LIFT_SPAN_MULT,
-  crossingArcPositions,
-  densifyAroundArcs,
-  liftPointsAtJumps,
   polylineToCurve,
   tubeSegmentCount,
 } from './tube-geom';
@@ -77,7 +75,20 @@ export default function Tube({
   const isJumper = run.kind === 'jumper';
   const radius = (isJumper ? diameterMM * 0.5 : diameterMM) / 2;
 
-  const segments = useMemo(() => splitRunBySegments(run), [run]);
+  // Electrode layouts are worked out here, not inside <Electrode>, because a
+  // double-back fold REPLACES the last stretch of the drawn tube: the tube
+  // has to be trimmed by exactly what the fold covers, so both halves must
+  // come from the same computation. Layout uses the rendered segment's
+  // points (which follow arc segments), not the raw polyline.
+  const { segments, electrodes } = useMemo(
+    () => layoutRunGlass(run, diameterMM, isJumper),
+    [run, diameterMM, isJumper],
+  );
+
+  const segmentCrossings = useMemo(
+    () => crossingsBySegment(segments, crossingPoints, radius),
+    [segments, crossingPoints, radius],
+  );
 
   if (segments.length === 0) return null;
 
@@ -90,17 +101,19 @@ export default function Tube({
           radius={radius}
           color={run.color}
           isJumper={isJumper}
-          crossingPoints={crossingPoints}
+          crossingPoints={segmentCrossings[idx]}
         />
       ))}
-      {run.electrodes?.map((_, electrodeIdx) => (
-        <Electrode
-          key={`electrode-${electrodeIdx}`}
-          run={run}
-          electrodeIndex={electrodeIdx}
-          defaultDiameterMM={defaultDiameterMM}
-        />
-      ))}
+      {electrodes.map((e, electrodeIdx) =>
+        e ? (
+          <Electrode
+            key={`electrode-${electrodeIdx}`}
+            electrode={e.electrode}
+            layout={e.layout}
+            tubeDiameterMM={diameterMM}
+          />
+        ) : null,
+      )}
     </>
   );
 }
@@ -134,36 +147,11 @@ function TubeSegment({
 }) {
   const geometry = useMemo(() => {
     if (segment.points.length < 2) return null;
-    // Tier 3 #68 — lift the polyline at jump points before feeding to
-    // the curve so the tube physically arcs out of plane there.
-    // Tier 3 #77 — drop-bend indices apply a separate, shallower
-    // lift kernel (0.5× diameter vs 2.5× for jumps). Composed via
-    // max() per-point so a jump-adjacent-to-drop reads as the
-    // taller jump silhouette plus a separate subtle dip.
-    // Tolerance is half a radius: generous enough to match a crossing onto the
-    // segment that owns it, tight enough not to claim a crossing on a
-    // different tube passing close by.
-    const crossingArcs = crossingPoints?.length
-      ? crossingArcPositions(segment.points, crossingPoints, radius * 0.5)
-      : [];
-    // Z can only be expressed at vertices that exist. A crossing halfway along
-    // a two-point line (Line / Rect tools) has none nearby, so without this the
-    // lift silently evaluates to zero and the glass still interpenetrates.
-    const halfSpan = (AUTO_CROSSING_LIFT_SPAN_MULT * radius * 2) / 2;
-    const dense = crossingArcs.length
-      ? densifyAroundArcs(segment.points, crossingArcs, halfSpan, halfSpan / 6)
-      : null;
-    const pts = dense ? dense.points : segment.points;
-    const remap = (i: number) => (dense ? (dense.indexMap[i] ?? i) : i);
-    const lifted = liftPointsAtJumps(
-      pts,
-      segment.jumpPolylineIndices.map(remap),
-      radius * 2,
-      segment.dropBendPolylineIndices.map(remap),
-      crossingArcs,
-    );
-    const curve = polylineToCurve(lifted, segment.closed);
-    const segCount = tubeSegmentCount(segment.points);
+    const shaped = segmentCentreline(segment, radius, crossingPoints);
+    const curve = polylineToCurve(shaped, segment.closed);
+    const segCount = segment.closed
+      ? tubeSegmentCount(segment.points)
+      : Math.max(tubeSegmentCount(segment.points), Math.min(800, Math.round(pathLength(shaped) / 2)));
     return new THREE.TubeGeometry(
       curve,
       segCount,
@@ -176,6 +164,7 @@ function TubeSegment({
     segment.closed,
     segment.jumpPolylineIndices,
     segment.dropBendPolylineIndices,
+    segment.doublebackPolylineIndices,
     crossingPoints,
     radius,
   ]);

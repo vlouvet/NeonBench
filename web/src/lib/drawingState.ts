@@ -39,6 +39,7 @@ export type DrawingTool =
   // reducer's `switchTool` clears sibling-tool anchors when the
   // operator picks this tool.
   | 'drop_bend'
+  | 'rise_turn'
   | 'insert-doubleback'
   | 'bend'
   | 'label'
@@ -87,6 +88,7 @@ export type DrawingState =
         | 'support'
         | 'doubleback'
         | 'drop_bend'
+        | 'rise_turn'
         | 'insert-doubleback'
         | 'bend'
         | 'label'

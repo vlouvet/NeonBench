@@ -191,6 +191,24 @@ export type DesignDoc = {
   // with DisallowUnknownFields, so this and the Go struct move together
   // or every save 400s.
   circuits?: Circuit[];
+  // What an automated action (Make neon tubes) did, step by step, with the
+  // manual way to do each step. A record for audit and training — nothing
+  // reads it back to change geometry. Mirrors `designdoc.Doc.ProcessLog`;
+  // the Go decoder disallows unknown fields, so the two move together.
+  process_log?: ProcessStep[];
+};
+
+export type ProcessStep = {
+  /** The action that produced the step, e.g. "Make neon tubes". */
+  source: string;
+  /** The manual tool that does the same thing. */
+  tool: string;
+  /** The run the step acted on, named as it was when the step ran. */
+  run_id?: string;
+  /** What changed. */
+  did: string;
+  /** How to do it by hand. */
+  manual: string;
 };
 
 // Tier 2 #136 — one electrical circuit: the glass between a single pair of
@@ -352,7 +370,10 @@ export type Annotation = {
   // visual reads as a subtle dip rather than a clear bridge. Pure-
   // additive JSON; old design blobs without this value deserialize
   // cleanly to one of the three pre-existing kinds.
-  kind: 'jump' | 'support' | 'doubleback' | 'drop_bend';
+  // `rise_turn` — a tube END that turns 90° away from the face so its
+  // electrode points straight back at the wall (Blazek's "rise turn" /
+  // "drop turn" ends). Go keeps Annotation.kind as a free string.
+  kind: 'jump' | 'support' | 'doubleback' | 'drop_bend' | 'rise_turn';
   live_index: number;
 };
 
